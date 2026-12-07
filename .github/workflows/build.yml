@@ -86,7 +86,7 @@ jobs:
           version: 9
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
           cache: pnpm
@@ -527,7 +527,7 @@ jobs:
         # （`node --test tests/*.test.ts`），需要 Node >= 22.18 的原生 TypeScript 支持；
         # 在 Node 20 上会抛 ERR_UNKNOWN_FILE_EXTENSION: Unknown file extension ".ts"。
         # 只在测试步骤前后切换版本，打包链路继续使用上面已确定的 Node 20（已验证组合）。
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 
@@ -561,7 +561,7 @@ jobs:
         run: pnpm exec vue-tsc --noEmit
 
       - name: Restore Node.js for packaging
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
 
@@ -614,7 +614,7 @@ jobs:
         # Linux 那条在 v1.4.2 已**重新启用**（根因是「未打包路径跳过了 LD_PRELOAD 修复」，
         # 已由 `YANMUSIC_SMOKE` 开关修正），所以这里也要覆盖 Linux。
         if: runner.os != 'Linux' || matrix.electron_builder_args == ''
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 
