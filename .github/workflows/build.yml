@@ -32,7 +32,7 @@ jobs:
         # 合并成同时包含双架构 `files` 的最终 `latest.yml` / `latest-mac.yml`。
         # Linux 的 feed 天然按架构命名，不参与合并（update_feed_source 显式留空）。
         include:
-          - os: macos-14
+          - os: macos-15
             rust_target: aarch64-apple-darwin
             electron_builder_args: ''
             artifact_name: YanMusic-macOS-arm64
