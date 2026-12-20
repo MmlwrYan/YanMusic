@@ -445,36 +445,39 @@ jobs:
                 echo "/usr/local/bin    :"; ls -la /usr/local/bin 2>&1 | head -20 || true
                 exit 1
               fi
-              # 安装 mpv（不再用 `|| true` 静默吞错）：显式记录退出码，
-              # 随后以实际产物（brew --prefix 与 lib 目录）为准校验，校验不过才失败
-              set +e
-              /usr/local/bin/brew install mpv
-              BREW_MPV_CODE=$?
-              set -e
-              echo "brew install mpv 退出码: $BREW_MPV_CODE"
-              if [ "$BREW_MPV_CODE" -ne 0 ]; then
-                echo "WARNING: brew install mpv 非零退出（已显式记录，不再静默忽略）；继续按实际产物校验"
-              fi
-              X86_MPV_PREFIX="$(/usr/local/bin/brew --prefix mpv 2>/dev/null || true)"
-              if [ -z "$X86_MPV_PREFIX" ] || [ ! -d "$X86_MPV_PREFIX/lib" ]; then
-                echo "ERROR: mpv x86_64 安装失败，未找到 mpv 前缀或 lib 目录"
-                echo "=== 诊断 ==="
-                echo "brew --prefix mpv    : ${X86_MPV_PREFIX:-<空>}"
-                echo "brew --version       : $(/usr/local/bin/brew --version 2>&1 | head -1 || true)"
-                echo "brew list --versions : $(/usr/local/bin/brew list --versions mpv 2>&1 | head -3 || true)"
-                echo "brew config          : $(/usr/local/bin/brew config 2>&1 | grep -E 'HOMEBREW_PREFIX|HOMEBREW_PROCESSOR' | head -5 || true)"
+              # v2.0.1：Homebrew Intel（/usr/local）在当前 runner 上 `brew install mpv`
+              # 会长时间卡在依赖安装（实测 30+ 分钟仍未结束；v2.0.0 时同样命令约 53 秒），
+              # 且 x64 的 mpv bottle 可用性不受本项目控制。
+              # 为保证发布可复现与构建时间可控，x64 直接复用 v2.0.0 已发布产物中的
+              # libmpv 及其全部依赖（同一来源的 Homebrew 库，2.0.0 已验证可启动/可播放），
+              # 不再现场 brew。后续升级 libmpv 时同步更新这两个常量并做 macOS 冒烟。
+              PREV_RELEASE_TAG="v2.0.0"
+              PREV_ASSET="YanMusic-2.0.0-mac-x64.zip"
+              MPV_ZIP="/tmp/yanmusic-mac-x64-mpv.zip"
+              MPV_EXTRACT="/tmp/yanmusic-mac-x64-mpv"
+              echo "Downloading libmpv bundle from $PREV_RELEASE_TAG/$PREV_ASSET ..."
+              curl -fL --retry 3 --retry-delay 2 \
+                -H "Authorization: Bearer $MPV_RELEASES_TOKEN" \
+                -o "$MPV_ZIP" \
+                "https://github.com/MmlwrYan/YanMusic/releases/download/$PREV_RELEASE_TAG/$PREV_ASSET"
+              rm -rf "$MPV_EXTRACT"
+              mkdir -p "$MPV_EXTRACT"
+              # 只解包 Resources/mpv，避免解压整个 ~165MB 应用
+              unzip -q "$MPV_ZIP" '*/Contents/Resources/mpv/*' -d "$MPV_EXTRACT"
+              MPV_SOURCE_DIR="$(find "$MPV_EXTRACT" -type d -path '*/Contents/Resources/mpv' | head -1)"
+              if [ -z "$MPV_SOURCE_DIR" ] || [ ! -d "$MPV_SOURCE_DIR" ]; then
+                echo "ERROR: 未在 $PREV_ASSET 中找到 Contents/Resources/mpv"
+                find "$MPV_EXTRACT" -maxdepth 5 -type d | head -40 || true
                 exit 1
               fi
-              cp "$X86_MPV_PREFIX"/lib/libmpv*.dylib build/mpv/ 2>/dev/null || true
-              for lib in build/mpv/libmpv*.dylib; do
-                [ -f "$lib" ] || continue
-                copy_dylibs_recursive "$lib" "build/mpv"
-              done
+              find "$MPV_SOURCE_DIR" -maxdepth 1 -type f -exec cp {} build/mpv/ \;
               if ! ls build/mpv/libmpv*.dylib >/dev/null 2>&1; then
-                echo "ERROR: 未从 x86_64 mpv 复制到任何 libmpv dylib"
-                echo "=== build/mpv ==="; ls -la build/mpv/ 2>&1 | head -20 || true
+                echo "ERROR: 未从 $PREV_ASSET 复制到任何 libmpv dylib"
+                echo "=== build/mpv ==="
+                ls -la build/mpv/ 2>&1 | head -20 || true
                 exit 1
               fi
+              rm -rf "$MPV_EXTRACT" "$MPV_ZIP"
               fix_macos_rpaths "build/mpv"
               verify_macos_bundle_deps "build/mpv"
               sign_macos_macho_dir "build/mpv"
