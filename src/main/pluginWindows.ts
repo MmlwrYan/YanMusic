@@ -21,6 +21,7 @@ import { getKvStorage } from './storage/kv';
 import log from './logger';
 import { WindowDragController } from './pluginWindowInteraction';
 import { attachLoadFailureRecovery } from './loadFailureRecovery';
+import { getPluginIdValidationError } from './plugins/common';
 
 type PluginWindowRecord = {
   pluginId: string;
@@ -393,8 +394,18 @@ const recreatePluginWindowForPresentation = async (
   return createPluginWindow(descriptor, recreateOptions);
 };
 
-const getRecord = (pluginId: string, windowId: string) =>
-  pluginWindows.get(getWindowKey(pluginId, windowId)) ?? null;
+/**
+ * 按（归一化后的）pluginId / windowId 取窗口记录。
+ *
+ * P1-2 / P1-4：归一化后为空（非字符串、`.`、`..`、路径分隔符等）直接视为不存在，
+ * 避免旧 `normalizePluginId` 把数组拼成合法 id、或把 `..` 带进窗口 key 后命中他人窗口。
+ */
+const getRecord = (pluginId: string, windowId: string) => {
+  const normalizedPluginId = normalizePluginId(pluginId);
+  const normalizedWindowId = normalizePluginId(windowId);
+  if (!normalizedPluginId || !normalizedWindowId) return null;
+  return pluginWindows.get(`${normalizedPluginId}:${normalizedWindowId}`) ?? null;
+};
 
 export const getPluginWindow = (pluginId: string, windowId: string) =>
   getRecord(pluginId, windowId)?.window ?? null;
@@ -404,6 +415,11 @@ export const showPluginWindow = async (
   windowId: string,
   options: PluginWindowShowOptions = {},
 ): Promise<PluginWindowResult> => {
+  // P1-4：创建窗口会派生 `persist:plugin-window-<pluginId>-<windowId>` 分区名，
+  // 这里与其它能力入口一致，先要求严格合法的 pluginId（非字符串、`..`、分隔符直接拒绝）。
+  const pluginIdError = getPluginIdValidationError(pluginId, '插件 ID');
+  if (pluginIdError) return { ok: false, error: pluginIdError };
+
   const plugin = getPluginDescriptor(pluginId);
   if (!plugin) return { ok: false, error: '插件不存在' };
   if (plugin.invalid) return { ok: false, error: plugin.error || '插件无效' };
@@ -542,6 +558,10 @@ export const closePluginWindows = (pluginId?: string) => {
 };
 
 export const getPluginWindowContext = (pluginId: string, windowId: string) => {
+  // P1-2 / P1-4：非字符串或非法 pluginId 不得命中任何插件窗口上下文。
+  const pluginIdError = getPluginIdValidationError(pluginId, '插件 ID');
+  if (pluginIdError) return { ok: false as const, error: pluginIdError };
+
   const plugin = getPluginDescriptor(pluginId);
   if (!plugin) return { ok: false as const, error: '插件不存在' };
   if (plugin.invalid) return { ok: false as const, error: plugin.error || '插件无效' };

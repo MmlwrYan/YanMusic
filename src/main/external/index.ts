@@ -6,6 +6,7 @@ import type {
   ResolvePlaylistResponse,
 } from '../../shared/external';
 import type { ExternalProvider, ProviderContext } from './types';
+import { explicitProviderInputError } from './inputPolicy.ts';
 import { neteaseProvider } from './providers/netease';
 import { qqmusicProvider } from './providers/qqmusic';
 import { kuwoProvider } from './providers/kuwo';
@@ -97,16 +98,28 @@ const detectProvider = (input: string): ExternalProvider | null => {
 export const resolvePlaylist = async (
   req: ResolvePlaylistRequest,
 ): Promise<ResolvePlaylistResponse> => {
-  const input = String(req?.input ?? '').trim();
+  // IPC 入参是不可信输入：null/undefined 等非对象 payload 也按空请求处理，不抛 TypeError
+  const request = (req ?? {}) as Partial<ResolvePlaylistRequest>;
+  const input = String(request.input ?? '').trim();
   if (!input) {
     return { ok: false, error: '请输入歌单链接或文本', code: 'EMPTY_INPUT' };
   }
 
   let provider: ExternalProvider | null = null;
-  if (req.provider && req.provider !== 'auto') {
-    provider = PROVIDER_MAP[req.provider] ?? null;
+  if (request.provider && request.provider !== 'auto') {
+    // 只认自有键：避免 `__proto__`/`toString` 等原型键被当成 provider（否则后续
+    // `provider.canHandle`/`resolve` 会抛 TypeError，绕过下面的 try/catch）。
+    provider = Object.prototype.hasOwnProperty.call(PROVIDER_MAP, request.provider)
+      ? (PROVIDER_MAP[request.provider] ?? null)
+      : null;
     if (!provider) {
-      return { ok: false, error: `不支持的来源: ${req.provider}`, code: 'UNKNOWN_PROVIDER' };
+      return { ok: false, error: `不支持的来源: ${request.provider}`, code: 'UNKNOWN_PROVIDER' };
+    }
+    // MS-P1-4：显式 provider 不再跳过校验。输入里带 URL 时，URL 必须通过该 provider
+    // 自己的来源白名单（如选「酷狗」时只接受酷狗 HTTPS 链接）；纯 ID/文本仍放行。
+    const inputError = explicitProviderInputError(provider.id, input, provider.canHandle);
+    if (inputError) {
+      return { ok: false, error: inputError, code: 'PROVIDER_MISMATCH' };
     }
   } else {
     provider = detectProvider(input);

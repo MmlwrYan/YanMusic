@@ -1,3 +1,5 @@
+import { normalizePluginId } from './common.ts';
+
 /**
  * P-3（v1.3.0）：插件能力调用的**发送方身份绑定**（M-1）。
  *
@@ -147,10 +149,15 @@ export const PLUGIN_IDENTITY_CHANNELS: ReadonlySet<string> = new Set<string>([
  */
 const senderOwners = new Map<number, string>();
 
-/** 登记某个 WebContents 归属的插件。非法入参（非正整数 id / 空 pluginId）静默忽略。 */
+/**
+ * 登记某个 WebContents 归属的插件。
+ *
+ * 非法入参（非正整数 id / 非字符串或非法 pluginId）静默忽略。登记前统一做与调用侧相同的
+ * `normalizePluginId`，避免“登记值未归一、声明值已归一”造成口径不一致（P1-2）。
+ */
 export const registerPluginSender = (webContentsId: number, pluginId: string): void => {
   if (!Number.isInteger(webContentsId) || webContentsId <= 0) return;
-  const normalized = String(pluginId ?? '').trim();
+  const normalized = normalizePluginId(pluginId);
   if (!normalized) return;
   senderOwners.set(webContentsId, normalized);
 };
@@ -173,30 +180,47 @@ export const resetPluginSenderRegistryForTest = (): void => {
   senderOwners.clear();
 };
 
-export type PluginIdentityVerdict = 'allow' | 'mismatch' | 'unknown-sender' | 'not-applicable';
+export type PluginIdentityVerdict =
+  'allow' | 'mismatch' | 'unknown-sender' | 'not-applicable' | 'invalid';
 
 /**
  * **纯判定**：唯一判定口径（不读注册表、无副作用，故可直接单测）。
  *
- * 四种情形：
- * 1. `not-applicable` —— 声明的 `pluginId` 不是非空字符串（可选参数缺省、首参为数组等），
- *    本校验不适用于该调用；
- * 2. `unknown-sender` —— 反查不到发送方归属（**插件在主窗口内运行**）。按规划 §7
+ * 五种情形：
+ * 1. `not-applicable` —— `pluginId` 参数**未提供**（`undefined`，例如可选参数的
+ *    `plugins:failure:clear`），本校验不适用于该调用；
+ * 2. `invalid` —— 声明了 `pluginId`，但它是非字符串（数组/对象/数字/`null`）或归一化后
+ *    为空（`.`、`..`、空串、路径分隔符…）。**必须拒绝**（P1-2：旧实现把非字符串判为
+ *    `not-applicable` 放行，下游再用 `String()` 强转成受害者 id，插件窗口可借此冒充任意插件）；
+ * 3. `unknown-sender` —— 反查不到发送方归属（**插件在主窗口内运行**）。按规划 §7
  *    **放行**，但 guard 会为它留下观测计数；
- * 3. `allow` —— 反查成功且与声明一致（正品插件的正常路径）；
- * 4. `mismatch` —— 反查成功但与声明不同（**冒充他人**，唯一被拒的情形）。
+ * 4. `allow` —— 反查成功且与声明一致（正品插件的正常路径）；
+ * 5. `mismatch` —— 反查成功但与声明不同（**冒充他人**，被拒）。
  *
- * ⚠️ 刻意把四种情形都返回出来，而不是只给 `allow | mismatch` 两值：
- * 否则 guard 必须自己再判一次「是否未知来源」，就形成**两处判定口径** ——
+ * 比较前对**双方**做同一 `normalizePluginId`：下游能力实现用的就是归一化后的 id，
+ * 若守卫用原始字符串、下游用归一化值，又会形成两套口径（P1-2 的根因形态）。
+ * 归一化后为空（如 `..`、`/x`、含 NUL）一律视为非法声明，而不是“不适用”。
+ *
+ * ⚠️ 刻意把情形都返回出来，而不是只给 `allow | mismatch` 两值：
+ * 否则 guard 必须自己再判一次「是否未知来源 / 是否非法」，就形成**两处判定口径** ——
  * 那正是 F-1（`ctx.net.fetch` 漏门禁）的根因形态。
  */
 export const evaluatePluginIdentity = (
   resolvedPluginId: string | null,
   claimedPluginId: unknown,
 ): PluginIdentityVerdict => {
-  if (typeof claimedPluginId !== 'string' || claimedPluginId.length === 0) return 'not-applicable';
+  // 仅「未提供」视为不适用；null / 数组 / 对象 / 数字都是显式声明，必须拒绝。
+  if (claimedPluginId === undefined) return 'not-applicable';
+  if (typeof claimedPluginId !== 'string') return 'invalid';
+
+  const normalizedClaimed = normalizePluginId(claimedPluginId);
+  if (!normalizedClaimed) return 'invalid';
+
   if (resolvedPluginId === null) return 'unknown-sender';
-  return resolvedPluginId === claimedPluginId ? 'allow' : 'mismatch';
+
+  const normalizedResolved = normalizePluginId(resolvedPluginId);
+  if (!normalizedResolved) return 'mismatch';
+  return normalizedResolved === normalizedClaimed ? 'allow' : 'mismatch';
 };
 
 export interface IpcSenderGuardParams {
@@ -236,9 +260,26 @@ export interface PluginIdentityUnknownSenderInfo {
   occurrences: number;
 }
 
+/** 非法声明（非字符串 / 归一化为空）：P1-2 回归的观测出口。 */
+export interface PluginIdentityInvalidClaimInfo {
+  channel: string;
+  /** `null` / `array` / `object` / `number` / `string` 等。 */
+  claimedType: string;
+  /** 声明值的截断摘要（仅用于日志排查；可能是空串）。 */
+  claimedPreview: string;
+}
+
 export interface PluginSenderGuardHooks {
   /** 反查成功但与声明不一致（= 冒充，已拒绝）。 */
   onMismatch?: (info: PluginIdentityMismatchInfo) => void;
+  /**
+   * 声明了 pluginId 但不是合法字符串（数组/对象/数字/null/空串/`..` 等），已拒绝。
+   *
+   * 这类调用在旧实现里会被判为 `not-applicable` 直接放行（P1-2），因此正常插件**不应**
+   * 触发它；一旦出现就应按攻击/缺陷日志排查。与 `onUnknownSender` 不同：此处不采样，
+   * 每次非法声明都回调（非法调用本身应是低频异常）。
+   */
+  onInvalidClaim?: (info: PluginIdentityInvalidClaimInfo) => void;
   /**
    * **本该校验但无法反查**（未知来源）：声明了 pluginId、通道在白名单内，
    * 却查不到发送方归属 —— 即「插件在主窗口内运行」的情形。
@@ -291,10 +332,32 @@ export const getUnknownSenderTotal = (): number =>
   [...unknownSenderCounters.values()].reduce((sum, value) => sum + value, 0);
 
 /**
+ * 把任意声明值压成可安全写入日志的短摘要。
+ *
+ * 刻意**不**对数组/对象做 `JSON.stringify`：声明值来自不可信 IPC，可能极大或循环引用，
+ * 序列化本身就会成为开销/异常源；只保留类型与长度已足够定位问题。
+ */
+const describeClaimedPluginId = (
+  value: unknown,
+): { claimedType: string; claimedPreview: string } => {
+  if (value === null) return { claimedType: 'null', claimedPreview: 'null' };
+  if (Array.isArray(value)) {
+    return { claimedType: 'array', claimedPreview: `array(${value.length})` };
+  }
+  if (typeof value === 'string') {
+    return { claimedType: 'string', claimedPreview: value.slice(0, 120) };
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return { claimedType: typeof value, claimedPreview: String(value).slice(0, 120) };
+  }
+  return { claimedType: typeof value, claimedPreview: '' };
+};
+
+/**
  * 生成注册表用的守卫函数（依赖倒置：`registry.ts` 只认识这个函数签名，
  * **不认识**插件身份概念）。
  *
- * @param hooks 观测出口。两者都**只在异常/未知情形触发**，故不会在热路径上制造噪声。
+ * @param hooks 观测出口。三者都**只在异常/未知情形触发**，故不会在热路径上制造噪声。
  */
 export const createPluginSenderGuard = (hooks?: PluginSenderGuardHooks): IpcSenderGuard => {
   return (params: IpcSenderGuardParams): IpcSenderGuardResult => {
@@ -303,13 +366,30 @@ export const createPluginSenderGuard = (hooks?: PluginSenderGuardHooks): IpcSend
     if (!PLUGIN_IDENTITY_CHANNELS.has(params.channel)) return ALLOW;
 
     const claimed = params.args[0];
-    const verdict = evaluatePluginIdentity(
-      resolvePluginIdByWebContentsId(params.webContentsId),
-      claimed,
-    );
+    const resolved = resolvePluginIdByWebContentsId(params.webContentsId);
+    const verdict = evaluatePluginIdentity(resolved, claimed);
 
     // 正品插件的正常路径 / 本校验不适用 —— 直接放行，零额外开销
     if (verdict === 'allow' || verdict === 'not-applicable') return ALLOW;
+
+    // P1-2：非法声明（非字符串 / 归一化为空）必须拒绝，不得再落到 not-applicable 放行。
+    if (verdict === 'invalid') {
+      const { claimedType, claimedPreview } = describeClaimedPluginId(claimed);
+      hooks?.onInvalidClaim?.({
+        channel: params.channel,
+        claimedType,
+        claimedPreview,
+      });
+      return {
+        ok: false,
+        error:
+          `插件身份非法：通道 "${params.channel}" 的 pluginId 必须是字符串形式的合法插件 ID` +
+          `（收到 ${claimedType}${claimedPreview ? `: ${claimedPreview}` : ''}）。` +
+          '能力调用只允许操作自身资源（P1-2 / M-1）。',
+      };
+    }
+
+    const claimedPluginId = normalizePluginId(claimed);
 
     if (verdict === 'unknown-sender') {
       // 未知来源：本该校验却无法反查（插件在主窗口内运行）。
@@ -319,16 +399,15 @@ export const createPluginSenderGuard = (hooks?: PluginSenderGuardHooks): IpcSend
       if (occurrences === 1 || occurrences % UNKNOWN_SENDER_SAMPLE_INTERVAL === 0) {
         hooks?.onUnknownSender?.({
           channel: params.channel,
-          claimedPluginId: String(claimed),
+          claimedPluginId,
           occurrences,
         });
       }
       return ALLOW;
     }
 
-    // verdict === 'mismatch'：唯一被拒的情形
-    const claimedPluginId = String(claimed);
-    const resolvedPluginId = resolvePluginIdByWebContentsId(params.webContentsId) as string;
+    // verdict === 'mismatch'：反查成功但与声明不同（冒充他人）
+    const resolvedPluginId = normalizePluginId(resolved ?? '');
     hooks?.onMismatch?.({
       channel: params.channel,
       resolvedPluginId,

@@ -1,8 +1,32 @@
 import type { ExternalPlaylist, ExternalTrack } from '../../../shared/external';
 import type { ExternalProvider, ProviderContext } from '../types';
+import { inputMatchesHosts, isAllowedHttpsUrl } from '../inputPolicy.ts';
 
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+/** 输入来源白名单（MS-P1-4 同类审计）：只看 hostname，不再用 `/music\.apple\.com/` 扫整串。 */
+const APPLE_INPUT_DOMAINS = ['music.apple.com'] as const;
+/** 分页 `next` 只允许 Apple 官方 API 域名（且必须 HTTPS）。 */
+const APPLE_API_DOMAINS = ['amp-api.music.apple.com'] as const;
+const APPLE_API_ORIGIN = 'https://amp-api.music.apple.com';
+
+/**
+ * 把 Apple API 返回的 `next` 解析成官方 API 地址；`next` 是远端可控输入，
+ * 必须防 `//evil.com`、`https://amp-api.music.apple.com@evil.com` 之类的跨主机跳转。
+ */
+const resolveAppleApiUrl = (raw: string): URL => {
+  let resolved: URL;
+  try {
+    resolved = new URL(String(raw ?? ''), `${APPLE_API_ORIGIN}/`);
+  } catch {
+    throw new Error('Apple Music 分页地址无效，已中止解析');
+  }
+  if (!isAllowedHttpsUrl(resolved, APPLE_API_DOMAINS)) {
+    throw new Error('Apple Music 分页地址不在官方 API 域名内，已拒绝请求');
+  }
+  return resolved;
+};
 
 /**
  * 从用户输入中提取 Apple Music playlist ID 和 storefront
@@ -165,9 +189,9 @@ const buildCoverUrl = (artwork?: ApplePlaylistAttributes['artwork']): string | u
 
 export const appleProvider: ExternalProvider = {
   id: 'apple',
-  canHandle: (input: string) => /music\.apple\.com/.test(input),
+  canHandle: (input: string) => inputMatchesHosts(input, APPLE_INPUT_DOMAINS),
   resolve: async (req, ctx): Promise<ExternalPlaylist> => {
-    const { id, storefront } = extractPlaylistInfo(req.input);
+    const { id, storefront } = extractPlaylistInfo(String(req?.input ?? ''));
     const token = await fetchDeveloperToken(ctx);
 
     const headers = {
@@ -201,7 +225,7 @@ export const appleProvider: ExternalProvider = {
     let page = 0;
     while (nextUrl && page < MAX_PAGES) {
       page++;
-      const pageUrl = `https://amp-api.music.apple.com${nextUrl}`;
+      const pageUrl = resolveAppleApiUrl(nextUrl).toString();
       const pageBody = (await ctx.fetchJson(pageUrl, headers)) as {
         data?: AppleTrackData[];
         next?: string;

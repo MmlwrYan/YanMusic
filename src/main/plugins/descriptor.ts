@@ -1,4 +1,5 @@
 import { app } from 'electron';
+import { createHash } from 'crypto';
 import { existsSync, readFileSync, statSync } from 'fs';
 import { basename, extname, join } from 'path';
 import { pathToFileURL } from 'url';
@@ -25,6 +26,8 @@ import {
   PLUGIN_WINDOW_MIN_HEIGHT,
   PLUGIN_WINDOW_MIN_WIDTH,
   clamp,
+  getPluginIdValidationError,
+  isValidPluginId,
   normalizePluginId,
 } from './common';
 import { resolvePluginFile } from './path';
@@ -157,20 +160,31 @@ const normalizePluginWindowDescriptors = (
   return { windows, error: '' };
 };
 
+const createFallbackManifest = (manifestPath: string): EchoPluginManifest => ({
+  id: basename(manifestPath),
+  name: basename(manifestPath),
+  version: '0.0.0',
+});
+
 export const readManifest = (
   manifestPath: string,
 ): { manifest: EchoPluginManifest; error: string } => {
   try {
     const raw = readFileSync(manifestPath, 'utf8');
-    const parsed = JSON.parse(raw) as EchoPluginManifest;
-    return { manifest: parsed, error: '' };
+    const parsed = JSON.parse(raw) as unknown;
+    // manifest.json 解析成功但顶层不是对象（null / 数组 / 字符串）时，后续读 `manifest.id`
+    // 会直接抛 TypeError，导致该目录在 listPlugins 里被整体跳过、界面完全看不到原因。
+    // 这里统一降级为“读取失败”，走 invalid 描述符路径，给用户明确错误。
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        manifest: createFallbackManifest(manifestPath),
+        error: 'manifest.json 顶层必须是对象',
+      };
+    }
+    return { manifest: parsed as EchoPluginManifest, error: '' };
   } catch (error) {
     return {
-      manifest: {
-        id: basename(manifestPath),
-        name: basename(manifestPath),
-        version: '0.0.0',
-      },
+      manifest: createFallbackManifest(manifestPath),
       error: error instanceof Error ? error.message : 'manifest 读取失败',
     };
   }
@@ -296,7 +310,10 @@ export const getyanmusicCompatibility = (manifest: EchoPluginManifest): EchoPlug
 
 export const validateManifest = (manifest: EchoPluginManifest, manifestError: string) => {
   if (manifestError) return manifestError;
-  if (!normalizePluginId(manifest.id)) return 'manifest.id 不能为空';
+  // P1-4：manifest.id 是 SQLite 子目录名、卸载目录名与身份主体，必须严格校验。
+  // 旧实现只检查 `normalizePluginId(manifest.id)` 非空，`..` / `.` 会被原样放行。
+  const pluginIdError = getPluginIdValidationError(manifest.id, 'manifest.id');
+  if (pluginIdError) return pluginIdError;
   if (!String(manifest.name ?? '').trim()) return 'manifest.name 不能为空';
   if (!String(manifest.version ?? '').trim()) return 'manifest.version 不能为空';
   const capabilitiesError = validateManifestCapabilities(manifest);
@@ -306,6 +323,22 @@ export const validateManifest = (manifest: EchoPluginManifest, manifestError: st
   return '';
 };
 
+/**
+ * manifest.id 缺失/非法时，给描述符一个**安全**的兜底 id。
+ *
+ * 旧实现直接回退到 `directoryName`（`normalizePluginId(directoryName) || directoryName`）；
+ * 当目录名是 `.` / `..` / 以点开头等旧式命名时，`id` 会再次变成可参与路径拼接的越界值。
+ * 这里只接受严格合法的目录名；否则按目录名派生稳定的 `invalid-<hash>`（不含路径字符）。
+ *
+ * 兜底 id 仅用于展示/定位/卸载；该插件仍会被 `validateManifest` 标为 invalid，
+ * 因此不能启用、不能打开 SQLite/Web 服务/进程等能力。
+ */
+const getFallbackPluginId = (directoryName: string) => {
+  if (isValidPluginId(directoryName)) return normalizePluginId(directoryName);
+  const digest = createHash('sha256').update(String(directoryName)).digest('hex').slice(0, 8);
+  return `invalid-${digest}`;
+};
+
 export const toDescriptor = (
   directory: string,
   directoryName: string,
@@ -313,7 +346,12 @@ export const toDescriptor = (
 ): EchoPluginDescriptor => {
   const manifestPath = join(directory, PLUGIN_MANIFEST_FILE);
   const { manifest, error: manifestError } = readManifest(manifestPath);
-  const id = normalizePluginId(manifest.id) || normalizePluginId(directoryName) || directoryName;
+  // P1-4：只有严格合法的 manifest.id 才能作为身份；非法值（`..`、`.`、路径分隔符…）
+  // 绝不参与 SQLite 根目录、卸载目录名、KV 前缀等派生。
+  // 注意：`manifestIdError` 由下方的 validateManifest 统一写入 error，插件仍标记 invalid。
+  const manifestIdError = getPluginIdValidationError(manifest.id, 'manifest.id');
+  const id =
+    (manifestIdError ? '' : normalizePluginId(manifest.id)) || getFallbackPluginId(directoryName);
   const mainFile = resolvePluginFile(directory, manifest.main || 'index.js');
   const styleFile = manifest.style ? resolvePluginFile(directory, manifest.style) : '';
   const { windows, error: windowError } = normalizePluginWindowDescriptors(id, directory, manifest);

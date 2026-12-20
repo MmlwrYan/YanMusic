@@ -1,5 +1,12 @@
 import type { ExternalPlaylist } from '../../../shared/external';
 import type { ExternalProvider } from '../types';
+import { inputMatchesHosts } from '../inputPolicy.ts';
+
+/**
+ * 输入来源白名单（MS-P1-4 同类审计）：只看解析后的 hostname。
+ * 该 provider 只抓固定模板地址（wapi.kuwo.cn），不抓用户输入 URL。
+ */
+const KUWO_INPUT_DOMAINS = ['kuwo.cn', 'kuwo.com'] as const;
 
 const extractId = (input: string): string => {
   const trimmed = input.trim();
@@ -49,9 +56,9 @@ interface KuwoPlaylistData {
 
 export const kuwoProvider: ExternalProvider = {
   id: 'kuwo',
-  canHandle: (input: string) => /kuwo\.cn|kuwo\.com/.test(input),
+  canHandle: (input: string) => inputMatchesHosts(input, KUWO_INPUT_DOMAINS),
   resolve: async (req, ctx): Promise<ExternalPlaylist> => {
-    const id = extractId(req.input);
+    const id = extractId(String(req?.input ?? ''));
     if (!id) throw new Error('未能从输入中识别酷我音乐歌单 ID');
 
     const headers = { 'User-Agent': UA };

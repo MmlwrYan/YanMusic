@@ -44,10 +44,12 @@
  * 而且**非 `.yml` 的产物必须带正确版本号** —— 版本号是从 `package.json` 读的，
  * 所以发新版时清单**不需要改**（除非产物集合真的变了，那时本来也该停下来看一眼）。
  *
- * 之所以连 `latest*.yml` 也逐个列出：它们是 electron-builder 的**自动更新元数据**，
- * 少一个就意味着某个平台的增量更新会失效 —— 这属于「发布不完整」，
- * 应当拦住而不是放行。（四条分别在 macOS 主线、macOS x64、Linux 主线、
- * Linux arm64 的构建里生成。）
+ * 之所以连 `latest*.yml` 也逐个列出：它们是**自动更新元数据**，少一个就意味着某个
+ * 平台的增量更新会失效 —— 这属于「发布不完整」，应当拦住而不是放行。
+ * v2.0.1（NB-01/NB-02）起：`latest-linux*.yml` 仍由 Linux 各腿直接生成；
+ * `latest.yml`（Windows）与 `latest-mac.yml`（macOS）改为由各腿先上传**唯一中间 feed**，
+ * release job 用 `scripts/merge-release-update-feeds.mjs` 合并双架构后再生成并删除中间文件。
+ * 本脚本只校验**文件名集合**；feed 的内容/哈希/双架构覆盖由合并脚本在上传前校验（NB-15）。
  *
  * ## 用法
  *

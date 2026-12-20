@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Electron-43.7.3-blue?logo=electron" alt="Electron">
+  <img src="https://img.shields.io/badge/Electron-43.7.9-blue?logo=electron" alt="Electron">
   <img src="https://img.shields.io/badge/Vue-3.5-brightgreen?logo=vue.js" alt="Vue 3">
   <img src="https://img.shields.io/badge/TypeScript-5.9-blue?logo=typescript" alt="TypeScript">
   <img src="https://img.shields.io/badge/Rust-napi--rs-orange?logo=rust" alt="Rust">
@@ -22,9 +22,9 @@
 ##  核心特性
 
 - **极致美学**：精心适配桌面端布局，支持深浅色模式与主题色自定义，完美兼顾信息密度、个性表达与沉浸式体验。
-- **数据安全**：官方服务器直连，数据不经过第三方服务器，保证用户数据安全。
+- **数据安全**：播放队列、收藏、听歌档案与设置默认只保存在本机；登录凭据与设备标识使用系统安全存储加密。音源请求直连各上游平台，但部分音源使用第三方聚合接口，详见下方「音源与数据流说明」。
 - **音乐推荐**：支持歌曲、歌单、歌手、专辑、排行榜等内容推荐。
-- **多维探索**：支持歌曲、歌手、专辑、歌单、歌词、MV 全方位搜索，快速发现心仪旋律。
+- **多维探索**：酷狗音源支持歌曲、歌手、专辑、歌单、歌词、MV 等搜索；网易云、酷我、JOOX 目前支持单曲搜索。
 - **外部歌单导入**：支持网易云、QQ 音乐、酷我、酷狗、汽水、Spotify、Apple Music 及文本歌单导入。
 - **进阶播放**：支持播放队列管理、播放模式切换、音量调节、进度拖动、倍速播放、淡入淡出切歌等核心播放能力。
 - **私人 FM**：智能推荐个性化电台，发现更多好音乐。
@@ -46,6 +46,23 @@
 - **自动更新**：内置应用更新检测与下载，支持静默更新。
 - **持续集成**：完善的 GitHub Actions 配置，支持多平台自动构建与 Release 发布。
 
+## 音源与数据流说明
+
+YanMusic 是第三方客户端，不同音源的数据出口与状态不同（截至 2.0.1）：
+
+| 音源 | 状态 | 请求去向 | 说明 |
+|---|---|---|---|
+| 酷狗 | 内置 | 酷狗官方接口（仓库内 `server/` 为 MIT 许可的 [KuGouMusicApi](https://github.com/MakcRe/KuGouMusicApi) 子模块） | 账号、歌单、云盘、一起听等均走酷狗账号体系 |
+| 网易云 | 内置（单曲搜索/取链/歌词接口） | `music.163.com` 官方接口 | 匿名、不需要登录凭据 |
+| 酷我 | 内置（单曲搜索/取链） | 第三方聚合接口 `oiapi.net` | 数据请求会经过第三方服务，可用性随上游变化 |
+| JOOX | 内置（单曲搜索/取链） | 第三方聚合接口 `apicx.asia` | 同上；token 可用环境变量覆盖，可能随上游变更失效 |
+| 汽水 | **实验性、当前界面未接入** | `api.qishui.com` + 本机汽水客户端私有模块 `bdms.node` | 2.0.1 仅保留主进程适配层与状态接口，**不随包分发私有模块、不提供界面入口**；后续版本视上游与合规情况决定是否开放 |
+| 外部歌单导入 | 内置 | 各平台页面/接口（网易云、QQ 音乐、酷我、酷狗、汽水、Spotify、Apple Music） | 仅解析歌单元数据；导入时按歌名在酷狗匹配，结果会变成酷狗曲目 |
+
+- 登录凭据、Cookie、代理密码、设备标识保存在本机并尽量使用系统安全存储；请勿手动分享日志或配置文件。
+- 插件网络与外部导入受应用的网络设置与权限边界约束；第三方聚合/抓取接口的可用性与数据准确性**不做保证**，请遵守各平台条款。
+- 如不希望使用第三方聚合音源，目前可忽略其搜索/播放入口；按音源关闭的开关将在后续版本提供。
+
 ## 音质音效
 
 - **音质**：DSD臻品音质、Hi-Res、SQ(flac)、HQ(320)、标准(128)
@@ -57,7 +74,7 @@
 
 ##  技术栈
 
-- **Desktop Shell**: [Electron](https://www.electronjs.org/) 43.7.3
+- **Desktop Shell**: [Electron](https://www.electronjs.org/) 43.7.9
 - **Frontend**: [Vue 3.5](https://vuejs.org/) + [TypeScript 5.9](https://www.typescriptlang.org/)
 - **Build Tool**: [Vite](https://vitejs.dev/) 8
 - **State Management**: [Pinia](https://pinia.vuejs.org/) + 自研 SQLite 持久化插件（`src/renderer/stores/sqlitePersist.ts`，经 `yan-storage` 原生模块落盘）

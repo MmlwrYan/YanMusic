@@ -20,7 +20,13 @@
  * 这样两边都能安全 import。
  */
 
-/** electron-builder 生成的自动更新元数据（逐个列出：少一个意味着某平台增量更新静默失效）。 */
+/**
+ * 自动更新元数据（逐个列出：少一个意味着某平台增量更新静默失效）。
+ *
+ * v2.0.1（NB-01/NB-02）起：`latest.yml`（Windows）与 `latest-mac.yml`（macOS）由
+ * `scripts/merge-release-update-feeds.mjs` 在 release job 合并双架构 `files` 后产出；
+ * `latest-linux*.yml` 仍由 Linux 各腿直接产出。最终文件名/数量保持不变（仍是 4 个）。
+ */
 export const EXPECTED_METADATA = [
   'latest.yml',
   'latest-linux.yml',

@@ -25,8 +25,19 @@ import type { Song } from '../src/renderer/models/song.ts';
  *
  * ## 为什么单元的 `isPlayableSong` 就能钉住它
  *
- * 它是队列过滤（`resolvePlayableQueue` / `splitValidSongs`）的唯一判据，
- * 且是纯函数 —— 用真实的网易云曲目形状喂进去即可复现，不需要起 GUI。
+ * 它是「单曲是否具备取链依据」的判据（行内播放、`resolvePlayableSongForRequest`、
+ * `SongList` 置灰等直接用它），且是纯函数 —— 用真实的网易云曲目形状喂进去即可复现，
+ * 不需要起 GUI。
+ *
+ * ## ⚠️ 它不是队列过滤的唯一判据（2.0.0 的测试假绿，v2.0.1 修正）
+ *
+ * `resolvePlayableQueue` → `splitValidSongs` 走的是 `shouldFilterInvalidSong`，
+ * 根本不调用 `isPlayableSong`。2.0.0 的 `shouldFilterInvalidSong` 只看酷狗 `hash`，
+ * 于是本文件通过并不代表「播放全部」可用（MS-P0-3）。
+ * v2.0.1 已让两处判据对懒解析源保持一致：`src/renderer/utils/song.ts` 的
+ * `shouldFilterInvalidSong` / `splitValidSongs` 回归见
+ * `tests/multi-source-song-matrix.test.ts`（含网易云「播放全部」队列非空的断言）。
+ * 本文件只锁 `isPlayableSong` 这一半，不要再把它当成队列过滤的覆盖。
  */
 
 /** 真实网易云曲目形状（由 `src/main/netease/map.ts` 产出）。 */
@@ -57,8 +68,8 @@ test('v2.0.0 ⑪：网易云曲目（hash 与 audioUrl 均为空）必须判为�
   assert.equal(
     isPlayableSong(song),
     true,
-    '网易云曲目必须判为可播 —— 否则会被队列过滤掉，并**回退去播另一首酷狗歌**，' +
-      '而日志里连 netease 请求都不会出现（极难排查）',
+    '网易云曲目必须判为可播 —— 否则行内播放会被直接拒绝（playTrack / resolvePlayableSongForRequest），' +
+      '而日志里连 netease 请求都不会出现（极难排查）；队列过滤另见 shouldFilterInvalidSong 的回归',
   );
 });
 
@@ -70,12 +81,14 @@ test('v2.0.0 ⑫：酷狗曲目判据不得被放宽（防止顺带改坏原有�
     '带 hash 的酷狗曲目仍应可播',
   );
 
-  // 无 hash 且无 audioUrl、且**不是**网易云来源：仍应判为不可播
+  // 无 hash、无 audioUrl、也没有 source / id 的空壳：仍应判为不可播。
+  // （v2.0.1 起，酷我 / JOOX / 汽水等懒解析源**有可用标识**时也会可播，
+  //   但那是按 source 精确放行，不是把判据放宽成恒真；矩阵见 multi-source-song-matrix.test.ts。）
   assert.equal(
     isPlayableSong({ hash: '', audioUrl: '', mixSongId: '' } as Song),
     false,
-    '无 hash / 无 audioUrl 的**非网易云**曲目仍应不可播 —— ' +
-      '这条是防止「为了让网易云能播」而把整个判据放宽成恒真',
+    '无 hash / 无 audioUrl、且无 source / id 的曲目仍应不可播 —— ' +
+      '这条是防止「为了让第三方源能播」而把整个判据放宽成恒真',
   );
 
   // 无版权（privilege=5）且 oldCpy!==1：即使来源是网易云也不可播

@@ -1,3 +1,99 @@
+## [2.0.1]
+
+> **本版主题：兑现 2.0.0 的承诺，堵住已复现的越权链。** 修复三条阻断级问题（多音源在渲染层跑不通、
+> mpv 加载/解码失败事件被吞、更新源由渲染层当次请求任意指定），以及插件身份/路径穿越、
+> 外部歌单导入 SSRF、分享 URL 导致退出、Windows arm64 / macOS x64 更新 feed 错误等。
+> **不改插件 API 形状、不改设置 schema、不新增功能、无需数据迁移。**
+
+### 修复
+
+- **P0 · 第三方曲目被误判为「同一首」**（`src/renderer/utils/song.ts` 的 `isSameSong`）。
+  2.0.0 对 `mixSongId` 只写了 `?? '0'`，而网易云 / 酷我 / JOOX 曲目给的是**空串**：`'' !== '0'` 且 `'' === ''`，
+  于任意两首第三方曲目都判为同曲，导致队列去重折叠、收藏/歌单误报「已存在」、删除连坐、下一首播放插不进去。
+  现在空串与 `'0'` 一律视为「无键」，并补「同来源 + 同 id」的命名空间化判据（跨源同 id 不相等；缺省 `source` 仍按酷狗）。
+- **P0 · 酷我 / JOOX 曲目被判不可播**（`isPlayableSong`）。
+  2.0.0 的「懒解析源」只特判了网易云（`hash || audioUrl` 对第三方恒为空），导致搜索页行内播放被静默拒绝、整行置灰。
+  现在 `netease` / `kuwo` / `joox` / `soda` 只要带本源可用标识（`id` / `songId` / `kuwoRid` / `jooxMid`）即视为具备取链依据；
+  版权 / VIP 约束不变，无来源无标识的曲目不予放宽。
+- **P0 · 第三方曲目「播放全部」被队列过滤清空**（`shouldFilterInvalidSong` / `splitValidSongs`）。
+  队列过滤仍以酷狗 `hash` 为准，而第三方 `hash` 恒空 → 搜索结果整队列被清空、批量播放直接返回失败。
+  现在懒解析源有标识即不丢弃；其余曲目保持原规则。修正了 `tests/netease-song-playable.test.ts` 中
+  「`isPlayableSong` 是队列过滤唯一判据」的错误前提注释，新增多源身份/可播性矩阵测试。
+- **P0 · mpv 加载/解码失败事件被整条吞掉**（`src/renderer/utils/player.ts` 与 `stores/player.ts`）。
+  `END_FILE(error)` 被包装成无 `detail` 的 `new Event('error')`，而 store 的 error 回调有
+  `!event.isTrusted && !event.detail` 守卫直接 `return` → 备用地址回退、失败提示、自动跳过与自动切歌全部不执行。
+  现在改派发带 `detail` 的 `CustomEvent('error')`（`getPlaybackErrorDetail` 校验）；
+  同时本地历史 / 听歌档案改为**首个有效播放进度到达后**才记录一次，失败曲目不再被写进去；
+  并加了「失败处理期间用户已切歌，不覆盖新曲目状态」的最小守卫。
+- **P0 · 更新检查接受渲染层传入的任意加速地址**（`src/main/ipc/settings.ts`、`src/shared/github-accelerator.ts`）。
+  `check-for-updates` 不再读取 payload 的 `githubProxyUrl`；更新源与 Arch Linux 手动下载均改为主进程从持久化设置
+  `pinia:setting.githubProxyUrl` 读取，并校验为 HTTPS、公网域名、默认 443、无凭据 / query / hash（非法则回退直连 GitHub）。
+  已登记插件窗口不再能调用 `check-for-updates` 与 `update:*` 通道。
+- **P1 · 插件身份绑定可被非字符串 `pluginId` 绕过**（`src/main/plugins/senderIdentity.ts`）。
+  旧实现把数组 / 对象 / 数字等声明判为 `not-applicable` 放行，下游再 `String()` 强转成受害者 id；
+  现在仅 `undefined` 视为不适用，非字符串或归一化为空一律 `invalid` 并拒绝；比较前双方统一归一化，并新增非法声明观测出口。
+- **P1 · 插件 ID 可路径穿越到应用主库 / `userData`**（`plugins/common.ts`、`safePath.ts`、`plugins.ts`、`pluginSqlite.ts`、`descriptor.ts` 等）。
+  `normalizePluginId` 不再 `String()` 强转或保留/吞掉穿越段；manifest.id、安装目标、SQLite 根/库文件、卸载目标均改为
+  「严格 ID + 插件根直接子目录」校验，`uninstall('..')` 不再触碰 `userData`；非法 id 的插件以 `invalid` 呈现，可查看原因/卸载。
+- **P1 · 插件窗口可调用宿主特权 IPC**（`src/main/ipc/permissions.ts`、`registry.ts`）。
+  2.0.1 起，**已登记插件窗口**发送方按通道 scope 强制拒绝（handler 抛错、listener 丢弃）；
+  补齐 `plugins:` 管理/安装/市场/安全模式等 → 仅主窗口、`external:` → 仅主窗口、`storage:` / `api:request` 排除插件窗口、
+  `check-for-updates` / `open-external` / `window-control` / `tray:` 等 → 仅主窗口等规则；preload 的 206 条通道全部有显式规则。
+  其它窗口（main / mini / desktop-lyric）仍只观测不拒绝，留待后续拆分 preload 后统一收口。
+- **P1 · 插件本地 Web 服务无 Host/Origin 校验与限流**（`pluginWebServer.ts` + `plugins/webServerPolicy.ts`）。
+  增加 Host 必须为本机且端口正确、Origin 若存在必须是本机源、`Sec-Fetch-Site` 仅 `same-origin`/`none`（挡 DNS rebinding 与跨站请求），
+  每 server 限流 240 请求/10 秒（429 + Retry-After）与待处理/在途上限；status 查询与 listen 增加能力/启用/安全模式与 owner 校验。
+  **本版刻意不强制 token**：`listen` 返回的 `server.url` 是既有插件契约，强制 token 会破坏现有插件与外部客户端，留给后续版本。
+- **P1 · 外部歌单导入存在 SSRF**（`src/main/external/*`）。
+  酷狗等 provider 的来源判定与抓取前校验改为基于 `new URL().hostname` 的白名单（不再对整串 `/kugou\.com/` 匹配）；
+  只允许 HTTPS、无凭据、默认端口；短链重定向逐跳重新校验、最多 5 跳、遇白名单外目标立即拒绝；
+  显式选择 provider 时带 URL 的输入也必须通过该 provider 的校验；修复 provider 映射表可被原型键污染。
+  新增 `tests/external-input-safety.test.ts` 覆盖 `http://127.0.0.1/?x=kugou.com`、`http://evil/t1.kugou.com/...` 等构造。
+- **P1 · 畸形分享 URL 可使主进程退出**（`src/shared/share.ts`、`src/main/share.ts`）。
+  URL 解码与解析全部 total 化（`%E0%A4%A`、`%`、`%00` 等返回 null 不再抛 `URIError`）；`open-url` / `second-instance` / 启动 argv
+  入口逐项 try/catch，单个坏链接不再中断启动或让应用退出。
+- **P1 · Windows arm64 拉错架构 / macOS x64 无 feed**（`.github/workflows/build.yml`、`scripts/merge-release-update-feeds.mjs`）。
+  每条构建腿把同名 `latest*.yml` 暂存为唯一中间名上传；release job 合并成同时包含 x64 与 arm64 `files` 的
+  `latest.yml` / `latest-mac.yml`（Windows 的 `NsisUpdater` 与 macOS 的 `MacUpdater` 会按本机架构自选），
+  并在上传前校验 feed 的 version、产物存在性、sha512 与 size；最终发布产物仍为 22 个。
+  新增合并脚本与其 14 个单测、CI 接线守卫 7 个。
+
+### 变更
+
+- **插件 ID 规则收紧**：manifest.id 须为 1–64 个字符、以字母/数字开头、仅 `A-Za-z0-9._-`、禁首尾点/连续 `..`/路径分隔符/NUL 与
+  Windows 保留设备名。旧插件若 id 不满足，会以 invalid 呈现（可见原因、可卸载），不会静默跳过。
+- **插件本地 Web 服务来自 `file://`（`Origin: null`）或跨站页面的请求会返回 403**；本地脚本 / Wallpaper Engine 等无 Origin 的请求不受影响。
+- **更新加速地址仅在是 HTTPS 公网域名、默认端口、无 query/hash/凭据时生效**；`http://`、内网、IP 等旧值会被忽略并直连 GitHub。
+  该地址现在只由主进程从已持久化的设置读取，`check-for-updates` 当次请求传入的值不再被采信。
+- **README**：新增「音源与数据流说明」——逐源列出请求去向（酷我经 `oiapi.net`、JOOX 经 `apicx.asia` 第三方聚合接口，
+  汽水为主进程适配层、实验性且当前界面未接入），修正「数据不经过第三方服务器」「全方位搜索」等与实现不符的表述；
+  Electron 徽标同步到 43.7.9。
+- **CI 发布身份**：`Create Release` 改用仓库 secret `RELEASE_TOKEN`（MmlwrYan 的 PAT）优先、`GITHUB_TOKEN` 兜底，
+  使 Release 作者为 MmlwrYan 而非 `github-actions[bot]`；三平台构建与 22 个产物的清单守卫保持不变。
+- **首屏体积基线按 V4-12 校准到本版实测值 1,140,307 B**（2.0.0 为 1,138,641 B，+1,666 B，来自多源身份判定与播放错误事件桥接）。
+
+### 说明
+
+- **验证结果（本机，Windows / Node 24.21 / pnpm 11）**：
+  - `pnpm test` → **614 tests / 608 pass / 0 fail / 6 skipped**（6 项为依赖原生 addon / 构建产物环境的用例，与 2.0.0 同类）；
+  - `pnpm lint` → 0 error / 0 warning；`pnpm exec vue-tsc --noEmit` → 0；`pnpm exec vite build` → 成功；
+  - 首屏入口资源 98 个 / **1,140,307 B**，基线已校准（tolerance 2% → 预算 1,163,113 B），`bundle-size-guard` 通过；
+  - 测试总数由 2.0.0 的 473 例增至 **614 例**（新增多源矩阵、播放失败事件/历史闸门、插件身份/ID/Web 服务、IPC 窗口范围、更新信任链、外部导入与分享 URL、feed 合并与 CI 接线等回归用例；其中 6 例因原生 addon 环境跳过）。
+  - 三平台 CI 结果见 v2.0.1 Release 的 Actions 运行；本机无三平台真机 GUI 验证。
+- **本版不改**：插件 API 形状、设置 schema、备份格式、音源响应协议、依赖版本（除 README 徽标）。
+- **已知限制与未处理项**（后续版本处理；不影响本版修复目标）：
+  1. **汽水音源**：主进程适配层（`/soda/*` 与 `SodaProvider`）存在，但渲染层未接入（无搜索入口 / 映射 / resolver）；README 已如实标注，本版不宣称可用。
+  2. **第三方曲目歌词**：`playback.ts` 仍以 `track.hash ?? track.id` 作为 `lyricHash`（第三方 `hash` 为空串），且歌词只走酷狗接口；2.0.0 的第三方「暂无歌词」问题未在本版处理。
+  3. **插件仍是同 realm 扩展**：2.0.1 只强制已登记插件窗口的 IPC 范围并修掉已复现的越权链；主窗口内插件仍与宿主同 realm、可触达 `window.electron` 与通用 KV（可影响 `pinia:setting` 等），
+     插件 Web 服务亦未强制 token。根治需要 preload 按窗口拆分 + 插件独立执行上下文 + KV 键级 ACL。
+  4. **自动更新签名**：Windows 安装包未签名（无 `publisherName`，electron-updater 会跳过安装包签名校验），macOS 未签名/未公证（自动安装仍不可用）。
+     本版修好了 feed 架构与更新源信任，但未解决签名；macOS 用户请手动下载安装包。
+  5. **插件市场/下载的加速地址**仍沿用旧逻辑（`plugin-source.ts` / `plugins.ts` 接受渲染层传入值），未在本版收紧。
+  6. 原生模块仍无 Rust 测试、`#[napi]` 无 panic 兜底；`addon.destroy()` 的 Windows 崩溃（0xC0000005）等原生问题留给 2.2。
+- **为什么这些未处理**：签名需要代码签名证书与发布密钥管理；插件隔离 / preload 拆分触及全部窗口与既有插件，属于 2.5/2.6 的结构性改动；
+  第三方歌词路由依赖 2.4 的音源协议统一。达到对应前提后即可排期（见路线图 `review/YanMusic-roadmap-2.0-to-3.0.md`）。
+- **升级/回滚**：本版无数据格式迁移；回滚到 2.0.0 不会破坏数据。新增的插件 ID 严格校验会让含非法 id 的旧插件变为 invalid，回滚后恢复原状。
+
 ## [2.0.0]
 
 > **本版主题：拓宽音源。** 新增**酷我**与 **JOOX** 两个音源（沿用 JJ Music

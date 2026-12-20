@@ -1,3 +1,15 @@
+/**
+ * 插件本地 Web 服务（P1-6，v2.0.1）。
+ *
+ * 准入策略抽到 `plugins/webServerPolicy.ts`（零 electron 依赖，可单测）：
+ * - Host 必须是 `127.0.0.1:<port>` / `localhost:<port>`（挡 DNS rebinding）；
+ * - Origin 若存在必须是本机源，`Origin: null` 拒绝（挡跨源网页 / file://）；
+ * - Sec-Fetch-Site 仅允许 `same-origin` / `none`（挡无 Origin 的跨站 GET）；
+ * - 每 server 有速率、并发与 pending 上限。
+ *
+ * ⚠️ 2.0.1 **不强制 token**：`listen` 返回的 `url` / `origin` 是既有插件契约（`server.url`），
+ * 强制 token 会破坏所有现有插件与外部本地客户端；可选 token 留待 2.1（见策略模块头部说明）。
+ */
 import { app, type WebContents } from 'electron';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import type {
@@ -10,6 +22,14 @@ import type {
   PluginWebServerStatusResult,
 } from '../shared/plugins';
 import log from './logger';
+import {
+  PLUGIN_WEB_SERVER_MAX_IN_FLIGHT_REQUESTS,
+  PLUGIN_WEB_SERVER_MAX_PENDING_REQUESTS,
+  consumePluginWebServerRateLimit,
+  createPluginWebServerRateLimitState,
+  evaluatePluginWebServerRequestGate,
+  type PluginWebServerRateLimitState,
+} from './plugins/webServerPolicy';
 
 const DEFAULT_PLUGIN_WEB_SERVER_HOST = '127.0.0.1';
 const MAX_PLUGIN_WEB_SERVER_REQUEST_BYTES = 2 * 1024 * 1024;
@@ -35,6 +55,10 @@ type PluginWebServerRecord = {
   url: string;
   startedAt: number;
   pendingRequests: Map<string, PendingRequest>;
+  /** P1-6：此刻正在处理（含读取请求体）的请求数；响应关闭时递减。 */
+  activeRequests: number;
+  /** P1-6：每 server 独立的固定窗口限流状态。 */
+  rateLimit: PluginWebServerRateLimitState;
   onOwnerDestroyed: () => void;
 };
 
@@ -263,7 +287,14 @@ export const closePluginWebServers = async (pluginId?: string): Promise<void> =>
   await Promise.all(records.map((record) => closeRecord(record)));
 };
 
-export const getPluginWebServerStatus = (pluginId: string): PluginWebServerStatusResult => {
+/**
+ * P1-6：状态查询必须带调用方 webContents，且只能查询**自己的** server。
+ * 旧实现无 owner 校验，任意渲染层可借数组/伪造 id 探测他人插件端口与运行状态。
+ */
+export const getPluginWebServerStatus = (
+  pluginId: string,
+  webContents: WebContents,
+): PluginWebServerStatusResult => {
   const record = servers.get(pluginId);
   if (!record) {
     return {
@@ -277,6 +308,9 @@ export const getPluginWebServerStatus = (pluginId: string): PluginWebServerStatu
       startedAt: 0,
       pendingRequests: 0,
     };
+  }
+  if (record.ownerWebContentsId !== webContents.id) {
+    return { ok: false, error: '插件 Web 服务不属于当前运行上下文' };
   }
   return getStatusFromRecord(record);
 };
@@ -354,9 +388,52 @@ export const listenPluginWebServer = async (
       return;
     }
 
+    // P1-6：在途请求计数；响应关闭（完成/中断/被拒绝）时释放。
+    record.activeRequests += 1;
+    response.once('close', () => {
+      record.activeRequests = Math.max(0, record.activeRequests - 1);
+    });
+
     try {
+      // P1-6 第一步：Host / Origin / Sec-Fetch-Site 校验必须在读取请求体之前完成。
+      // 未通过时直接回 400/403，不把请求转发给插件（挡 DNS rebinding 与任意网页 CSRF）。
+      const gate = evaluatePluginWebServerRequestGate(request.headers, record.port);
+      if (!gate.ok) {
+        sendSimpleResponse(response, gate.status, gate.error);
+        // 丢弃未读取的请求体，避免客户端继续灌数据；不 destroy，保证错误响应能发回。
+        request.resume();
+        return;
+      }
+
+      // P1-6 第二步：每 server 固定窗口限流（429 + Retry-After）。
+      const rate = consumePluginWebServerRateLimit(record.rateLimit);
+      if (!rate.allowed) {
+        if (!response.headersSent) {
+          response.setHeader('retry-after', String(rate.retryAfterSeconds));
+        }
+        sendSimpleResponse(response, 429, 'Too many requests');
+        request.resume();
+        return;
+      }
+
+      // P1-6 第三步：并发与 pending 上限（先挡在读取 body 之前，限制内存占用）。
+      if (
+        record.activeRequests > PLUGIN_WEB_SERVER_MAX_IN_FLIGHT_REQUESTS ||
+        record.pendingRequests.size >= PLUGIN_WEB_SERVER_MAX_PENDING_REQUESTS
+      ) {
+        sendSimpleResponse(response, 429, 'Plugin web server is busy');
+        request.resume();
+        return;
+      }
+
       const body = await getRequestBody(request);
       if (response.destroyed || response.writableEnded) return;
+
+      // 读取 body 期间可能有其他请求进入 pending：写入前再检查一次，避免 await 后的竞态。
+      if (record.pendingRequests.size >= PLUGIN_WEB_SERVER_MAX_PENDING_REQUESTS) {
+        sendSimpleResponse(response, 429, 'Plugin web server is busy');
+        return;
+      }
 
       const rawUrl = request.url || '/';
       const parsedUrl = new URL(rawUrl, record.origin);
@@ -442,6 +519,8 @@ export const listenPluginWebServer = async (
     url: `${origin}/`,
     startedAt: Date.now(),
     pendingRequests: new Map(),
+    activeRequests: 0,
+    rateLimit: createPluginWebServerRateLimitState(),
     onOwnerDestroyed,
   };
   webContents.once('destroyed', onOwnerDestroyed);

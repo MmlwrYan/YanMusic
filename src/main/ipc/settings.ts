@@ -22,6 +22,7 @@ import type { NetworkSettingsUpdateRequest } from '../../shared/network';
 import { getStartupDegradations } from '../startupDiagnostics';
 import {
   applyGithubAcceleratorUrl,
+  readTrustedGithubAcceleratorUrl,
   runGithubAcceleratorFallback,
 } from '../../shared/github-accelerator';
 import {
@@ -39,6 +40,7 @@ import type { LogSettings } from '../../shared/logging';
 import { formatUpdateCheckError } from '../../shared/update-error';
 import { applyLogSettings, getLogSettings } from '../logger';
 import { getPlaybackQueueStorage } from '../storage/playbackQueues';
+import { getPersistedRendererSettings } from '../storage/persistedStores';
 import { setMainAppSetting } from '../storage/settings';
 import { getNetworkSettingsState, updateNetworkSettings } from '../networkSettings';
 import {
@@ -176,6 +178,40 @@ const shouldUseArchManualUpdate = (): boolean => {
   if (!isArchLinux()) return false;
   if (process.env.APPIMAGE) return false;
   return readLinuxPackageType() !== 'pacman';
+};
+
+/**
+ * 读取更新加速地址的唯一可信来源（MC-P0-1，2.0.1）。
+ *
+ * 只信主进程可读的持久化设置（`pinia:setting` 的 `githubProxyUrl`），**忽略**
+ * 渲染层每次请求携带的 `githubProxyUrl` —— 渲染层 / 插件窗口无法再通过单次
+ * IPC 把更新 feed 指向任意主机。持久化值会先经 `readTrustedGithubAcceleratorUrl`
+ * 校验（仅公网 https origin、拒绝凭据/非 443 端口/localhost/内网 IP 等）；
+ * 不合法或读取失败时返回空串，调用方回退直连 GitHub。
+ */
+const getTrustedGithubAcceleratorUrl = (): string => {
+  let settings: unknown;
+  try {
+    settings = getPersistedRendererSettings();
+  } catch (error) {
+    log.warn(
+      '[Updater] Failed to read persisted GitHub accelerator setting; using GitHub directly:',
+      error,
+    );
+    return '';
+  }
+  const acceleratorUrl = readTrustedGithubAcceleratorUrl(settings);
+  const rawValue =
+    settings && typeof settings === 'object' && !Array.isArray(settings)
+      ? (settings as { githubProxyUrl?: unknown }).githubProxyUrl
+      : undefined;
+  if (!acceleratorUrl && typeof rawValue === 'string' && rawValue.trim()) {
+    // 不回显原始值：用户可能误把凭据写进 URL，日志/诊断包不应二次泄露。
+    log.warn(
+      '[Updater] Ignoring invalid persisted GitHub accelerator URL (requires public https origin); using GitHub directly.',
+    );
+  }
+  return acceleratorUrl;
 };
 
 const requestJson = async <T>(url: string): Promise<T> => {
@@ -991,7 +1027,8 @@ export const registerSettingsHandlers = ({ getMainWindow, mpvRef }: IpcContext) 
   const checkArchLinuxManualUpdate = async (payload: {
     prerelease: boolean;
     silent: boolean;
-    githubProxyUrl: string;
+    /** 必须来自 getTrustedGithubAcceleratorUrl()；applyGithubAcceleratorUrl 会再次校验。 */
+    acceleratorUrl: string;
   }): Promise<void> => {
     const { version: currentVersion } = getAppInfo();
     const releasesUrl = payload.prerelease
@@ -1035,7 +1072,7 @@ export const registerSettingsHandlers = ({ getMainWindow, mpvRef }: IpcContext) 
     const isPacmanPackage = isPacmanAssetName(archiveName);
     const downloadUrl =
       typeof archiveAsset?.browser_download_url === 'string'
-        ? applyGithubAcceleratorUrl(archiveAsset.browser_download_url, payload.githubProxyUrl)
+        ? applyGithubAcceleratorUrl(archiveAsset.browser_download_url, payload.acceleratorUrl)
         : releaseUrl;
     const downloadLabel = archiveAsset
       ? isPacmanPackage
@@ -1292,11 +1329,13 @@ export const registerSettingsHandlers = ({ getMainWindow, mpvRef }: IpcContext) 
 
   ipcRegistry.registerListener(
     'check-for-updates',
-    (_event, payload?: { prerelease?: boolean; silent?: boolean; githubProxyUrl?: string }) => {
+    // 渲染层仍会随请求带上 githubProxyUrl，但主进程**不读取**它：更新源只从
+    // 主进程持久化设置读取并校验（MC-P0-1）。prerelease / silent 只是布尔开关，
+    // 不参与主机/仓库选择；feed 的 host/repo 始终是硬编码的受信 GitHub 仓库。
+    (_event, payload?: { prerelease?: boolean; silent?: boolean }) => {
       const silent = Boolean(payload?.silent);
       setYanUpdaterSilent(silent);
       const prerelease = Boolean(payload?.prerelease);
-      const githubProxyUrl = payload?.githubProxyUrl?.trim() || '';
 
       if (isDev) {
         sendToRenderer('update-check-result', {
@@ -1309,8 +1348,12 @@ export const registerSettingsHandlers = ({ getMainWindow, mpvRef }: IpcContext) 
         return;
       }
 
+      // 唯一可信来源：主进程持久化设置（pinia:setting.githubProxyUrl），
+      // 合法性由 shared/github-accelerator 的纯函数校验；非法值回退直连 GitHub。
+      const acceleratorUrl = getTrustedGithubAcceleratorUrl();
+
       if (shouldUseArchManualUpdate()) {
-        checkArchLinuxManualUpdate({ prerelease, silent, githubProxyUrl }).catch((error) => {
+        checkArchLinuxManualUpdate({ prerelease, silent, acceleratorUrl }).catch((error) => {
           log.error('[Updater] Arch Linux manual check failed:', error);
           sendToRenderer('update-check-result', {
             status: 'error',
@@ -1333,7 +1376,7 @@ export const registerSettingsHandlers = ({ getMainWindow, mpvRef }: IpcContext) 
       }
 
       runManagedUpdaterOperation(() =>
-        checkForUpdatesWithFallback({ prerelease, acceleratorUrl: githubProxyUrl }),
+        checkForUpdatesWithFallback({ prerelease, acceleratorUrl }),
       ).catch((error) => {
         log.error('[Updater] Check failed:', error);
         sendToRenderer('update-check-result', {
@@ -1404,6 +1447,11 @@ export const registerSettingsHandlers = ({ getMainWindow, mpvRef }: IpcContext) 
   // 由于 listener 路径无法向调用方返回结果，这里沿用更新模块既有的
   // `update-download-status` 广播通道回传状态（渲染层 `downloadStatus` 消费它，
   // 而不是消费 `install()` 的返回值 —— 见 `stores/update.ts` 的 `install()`）。
+  //
+  // MC-P0-1 审计：update 相关通道里，唯一携带 URL 的渲染层输入是
+  // check-for-updates 的 githubProxyUrl（已忽略，改读持久化设置）；本通道只读
+  // 布尔 silent；update:download / cancel-download / get-state 不读 payload。
+  // 发送方限制（仅主窗口）由 IPC 权限层（ipc/permissions.ts + registry.ts）负责。
   ipcRegistry.registerListener('update:install', (_event, payload?: { silent?: boolean }) => {
     if (downloadState.status !== 'downloaded') {
       const error = '更新尚未下载完成，请下载完成后再安装。';

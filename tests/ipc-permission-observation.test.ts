@@ -22,9 +22,15 @@ import {
 /**
  * IMP-01 观测机制的守卫。
  *
- * 本轮范围冻结要求「白名单**只观测不拒绝**」。本文件把该红线固化为断言：
- * 默认配置下，任何通道、任何发送方都不得被拒绝；只有显式设置
- * `IPC_PERMISSION_STRICT` 才会拒绝（且默认关闭、本轮不得开启）。
+ * v1.3.0 范围冻结要求「白名单**只观测不拒绝**」；2.0.1（D/E）新增了**已登记
+ * plugin-window 发送方**的 scope 强制（handler 抛错 / listener 丢弃），其它窗口
+ * （main / mini-player / desktop-lyric）与未登记发送方仍只观测。
+ *
+ * 本文件守住两条红线：
+ *   1. 默认配置下，**未登记发送方与非 plugin-window 窗口**不得被拒绝；
+ *   2. `IPC_PERMISSION_STRICT` 仍默认关闭、不得硬编码开启（专项守卫在
+ *      `ipc-observation-coverage.test.ts`）。
+ * plugin-window 强制的行为测试见 `tests/ipc-plugin-window-scope.test.ts`。
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -62,17 +68,23 @@ const withEnv = (value: string | undefined, fn: () => void) => {
   }
 };
 
-test('红线：默认配置下任何通道与发送方都不得被拒绝', () => {
+test('红线（未登记发送方）：默认配置下任何通道与未登记发送方都不得被拒绝', () => {
+  resetIpcPermissionObservation();
   withEnv(undefined, () => {
     const channels = ['app:get-info', 'plugins:data:get', 'mpv:play', 'storage:kv:get', '未知通道'];
+    // 注意包含 plugin-window.html：URL 推断出 plugin-window 但 webContents.id 未登记，
+    // 2.0.1 的强制**只信登记表**，因此未登记发送方仍按「不确定 → 放行」处理。
     const senders = [INDEX, LYRIC, PLUGIN, 'https://example.com/x.html', '', undefined];
     for (const channel of channels) {
       for (const url of senders) {
         const result = observeIpcCall({ channel, url, webContentsId: 1 });
         assert.equal(result.rejected, false, `不得拒绝调用：channel=${channel} url=${String(url)}`);
+        assert.equal(result.enforced, false, '未登记发送方不得进入 2.0.1 强制范围');
+        assert.equal(result.rejectedBy, null);
       }
     }
   });
+  resetIpcPermissionObservation();
 });
 
 test('严格模式开关：默认关闭，且只认显式真值', () => {
@@ -113,14 +125,42 @@ test('发送方判定：index.html 必然 ambiguous（mini 播放器与主窗口
   assert.equal(classifySender('').ambiguous, true);
 });
 
-test('作用域表：可推断的收窄，不确定的填 all（all 的比例即设计成熟度）', () => {
+test('作用域表：2.0.1 收窄后，可推断的收窄、不确定的填 all', () => {
   assert.deepEqual(scopeForChannel('app:get-info'), ['main']);
   assert.deepEqual(scopeForChannel('plugins:data:get'), ['main', 'plugin-window']);
   assert.deepEqual(scopeForChannel('share:copy'), ['main', 'plugin-window']);
   assert.deepEqual(scopeForChannel('mpv:play'), ['main', 'mini-player', 'desktop-lyric']);
   assert.deepEqual(scopeForChannel('window-drag:start'), ['main', 'mini-player', 'desktop-lyric']);
+  // 2.0.1（D/E）：管理类 / 外部导入 / 更新 / 插件窗口特权面收窄
+  assert.deepEqual(scopeForChannel('plugins:list'), ['main']);
+  assert.deepEqual(scopeForChannel('plugins:install-local'), ['main']);
+  assert.deepEqual(scopeForChannel('external:resolve-playlist'), ['main']);
+  assert.deepEqual(scopeForChannel('api:request'), ['main', 'mini-player', 'desktop-lyric']);
+  assert.deepEqual(scopeForChannel('check-for-updates'), ['main']);
+  assert.deepEqual(scopeForChannel('open-external'), ['main']);
+  assert.deepEqual(scopeForChannel('update:install'), ['main']);
+  assert.deepEqual(scopeForChannel('update-theme'), ['main']);
+  assert.deepEqual(scopeForChannel('storage:kv:get'), ['main', 'mini-player', 'desktop-lyric']);
+  // 2.0.1：插件窗口仍需的能力通道显式放行
+  assert.deepEqual(scopeForChannel('plugins:fs:read-text-file'), ['main', 'plugin-window']);
+  assert.deepEqual(scopeForChannel('plugins:window:show'), ['main', 'plugin-window']);
+  assert.deepEqual(scopeForChannel('plugins:failure:report'), [
+    'main',
+    'mini-player',
+    'desktop-lyric',
+    'plugin-window',
+  ]);
+  assert.deepEqual(scopeForChannel('now-playing:get-snapshot'), [
+    'main',
+    'mini-player',
+    'desktop-lyric',
+    'plugin-window',
+  ]);
+  assert.deepEqual(scopeForChannel('now-playing:sync-snapshot'), ['main']);
+  // 直连注册且不消费 rejected 的通道保持 all（残余风险）
+  assert.equal(scopeForChannel('audio-spectrum:get-snapshot'), 'all');
+  assert.equal(scopeForChannel('media-control:update-state'), 'all');
   // 未命中规则 → all（不限制）
-  assert.equal(scopeForChannel('storage:kv:get'), 'all');
   assert.equal(scopeForChannel('某个未来通道'), 'all');
 });
 
@@ -190,7 +230,7 @@ test('日志写入失败不得影响主流程（未配置目录时静默跳过�
   assert.equal(result.occurrences, 1);
 });
 
-test('接线守卫：registry 两条路径都观测，且拒绝路径被严格模式开关守住', () => {
+test('接线守卫：registry 两条路径都观测，拒绝由 observeIpcCall 判定驱动（strict 或 plugin-window 强制）', () => {
   const registry = read('src/main/ipc/registry.ts');
   assert.ok(registry.includes('observeIpcCall('), 'registry 必须调用 observeIpcCall');
   assert.equal(
@@ -200,7 +240,23 @@ test('接线守卫：registry 两条路径都观测，且拒绝路径被严格�
   );
   assert.ok(
     registry.includes('observation.rejected'),
-    '拒绝必须由 observeIpcCall 的判定驱动（其内部再受严格模式开关约束）',
+    '拒绝必须由 observeIpcCall 的判定驱动（strict 或 2.0.1 plugin-window 强制）',
+  );
+  // handler 路径：拒绝时抛错，文案由 permissions.ts 纯函数按 rejectedBy 生成
+  assert.match(
+    registry,
+    /throw new Error\(describeIpcRejection\(observation\)\)/,
+    'handler 路径必须抛出带来源文案的拒绝错误',
+  );
+  // listener 路径：记录并丢弃（无法向调用方抛错）
+  assert.match(
+    registry,
+    /log\.error\('\[IPC\] listener blocked by permission enforcement',\s*\{[\s\S]*?\}\);\s*return;/,
+    'listener 路径必须记录拒绝并丢弃本次调用',
+  );
+  assert.ok(
+    registry.includes('rejectedBy: observation.rejectedBy'),
+    'listener 日志必须写明拒绝来源（plugin-window-scope / strict）',
   );
 
   const app = read('src/main/app.ts');
@@ -212,6 +268,15 @@ test('接线守卫：registry 两条路径都观测，且拒绝路径被严格�
   assert.ok(
     !/from ['"]electron['"]/.test(permissions),
     'permissions.ts 必须保持纯逻辑（不 import electron），以保证可单测',
+  );
+  // 2.0.1 强制 helper 必须留在纯模块，registry 只消费
+  assert.ok(
+    permissions.includes('export const evaluatePluginWindowEnforcement'),
+    'plugin-window 强制判定必须由 permissions.ts 的纯函数提供',
+  );
+  assert.ok(
+    permissions.includes('export const describeIpcRejection'),
+    '拒绝文案必须由 permissions.ts 的纯函数提供',
   );
 });
 
@@ -284,7 +349,7 @@ test('M-1：登记表优先于 URL 推断（URL 说 lyric、登记说 main 时�
   resetIpcPermissionObservation();
 });
 
-test('M-1：作用是「让判定变准」，而不是「立刻拒绝」——默认仍不得拒绝', () => {
+test('M-1：非 plugin-window 窗口「让判定变准」但不强制拒绝（2.0.1 仅 plugin-window 强制）', () => {
   resetIpcPermissionObservation();
 
   // 桌面歌词窗口（确定类型）调用只属于主窗口的通道 → allowed=false（判定准确了）
@@ -293,14 +358,16 @@ test('M-1：作用是「让判定变准」，而不是「立刻拒绝」——�
   assert.equal(decision.ambiguous, false);
   assert.equal(decision.allowed, false, '确定类型且不在作用域内 → allowed=false');
 
-  // 但默认（非严格模式）下仍然必须**放行** —— 本轮红线不变
+  // 但桌面歌词不属于 2.0.1 的强制范围，默认（非严格模式）下仍然**放行**
   const observed = observeIpcCall({
     channel: 'app:get-info',
     url: 'file:///C:/dist/desktop-lyric.html',
     webContentsId: 301,
   });
   assert.equal(observed.allowed, false);
-  assert.equal(observed.rejected, false, '默认配置下不得拒绝任何调用');
+  assert.equal(observed.rejected, false, '非 plugin-window 窗口默认不得拒绝');
+  assert.equal(observed.enforced, false);
+  assert.equal(observed.rejectedBy, null);
   assert.equal(isStrictModeEnabled(), false);
 
   resetIpcPermissionObservation();

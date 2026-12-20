@@ -117,29 +117,50 @@ const readSearchParams = (searchParams: URLSearchParams, excludedKeys: string[] 
 const withQuery = (target: ShareTarget, query: ShareTargetQuery): ShareTarget =>
   Object.keys(query).length > 0 ? { ...target, query } : target;
 
-const parseCustomShareUrl = (value: string): ShareTarget | null => {
-  const text = stripTrailingUrlPunctuation(value);
-  let url: URL;
+/**
+ * 安全解码：百分号编码来自外部输入（协议链接、argv、分享页 `target` 参数），
+ * 畸形序列（`%E0%A4%A`、`%`、`%00` 等）返回 null，绝不抛 `URIError`（P1-8）。
+ */
+const safeDecodeURIComponent = (value: string): string | null => {
   try {
-    url = new URL(text);
+    return decodeURIComponent(value);
   } catch {
     return null;
   }
-  if (url.protocol !== `${SHARE_SCHEME}:`) return null;
+};
 
-  const segments = url.pathname
-    .split('/')
-    .map((segment) => decodeURIComponent(segment.trim()))
-    .filter(Boolean);
-  const typeText = url.hostname || segments.shift() || '';
-  if (!isShareResourceType(typeText)) return null;
+/**
+ * 解析 `yanmusic://<type>/<id>`。**total function**：任何输入都返回 target 或 null，不抛错。
+ */
+const parseCustomShareUrl = (value: string): ShareTarget | null => {
+  try {
+    const text = stripTrailingUrlPunctuation(readText(value));
+    let url: URL;
+    try {
+      url = new URL(text);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== `${SHARE_SCHEME}:`) return null;
 
-  const id = readText(segments.shift());
-  if (!id) return null;
-  if (typeText === 'song' && !isSongShareId(id)) return null;
-  if (typeText === 'plugin' && !isPluginShareId(id)) return null;
+    const segments: string[] = [];
+    for (const rawSegment of url.pathname.split('/')) {
+      const segment = safeDecodeURIComponent(rawSegment.trim());
+      if (segment === null) return null;
+      if (segment) segments.push(segment);
+    }
+    const typeText = url.hostname || segments.shift() || '';
+    if (!isShareResourceType(typeText)) return null;
 
-  return withQuery({ type: typeText, id }, readSearchParams(url.searchParams));
+    const id = readText(segments.shift());
+    if (!id) return null;
+    if (typeText === 'song' && !isSongShareId(id)) return null;
+    if (typeText === 'plugin' && !isPluginShareId(id)) return null;
+
+    return withQuery({ type: typeText, id }, readSearchParams(url.searchParams));
+  } catch {
+    return null;
+  }
 };
 
 const parseShareTargetParts = (
@@ -200,62 +221,82 @@ export const buildShareWebUrl = (target: ShareTarget): string => {
   return url.toString();
 };
 
+/**
+ * 解析分享落地页链接。**total function**：畸形百分号编码等外部输入一律返回 null，不抛错。
+ */
 export const parseShareWebUrl = (value: string): ShareTarget | null => {
-  const text = stripTrailingUrlPunctuation(value);
-  let url: URL;
   try {
-    url = new URL(text);
+    const text = stripTrailingUrlPunctuation(readText(value));
+    let url: URL;
+    try {
+      url = new URL(text);
+    } catch {
+      return null;
+    }
+    const endpoint = matchShareWebEndpoint(url);
+    if (!endpoint) return null;
+
+    const pathname = url.pathname.replace(/\/$/, '');
+
+    const targetParam = readText(url.searchParams.get('target'));
+    if (targetParam) {
+      const target = parseCustomShareUrl(targetParam);
+      if (target) return target;
+    }
+
+    const queryTarget = parseShareTargetParts(
+      url.searchParams.get('type'),
+      url.searchParams.get('id'),
+      readSearchParams(url.searchParams, ['type', 'id', 'target']),
+    );
+    if (queryTarget) return queryTarget;
+
+    const pathRest = pathname.slice(endpoint.path.length).replace(/^\/+/, '');
+    const [pathType, ...pathIdParts] = pathRest.split('/').filter(Boolean);
+    if (!pathType || pathIdParts.length === 0) return null;
+
+    const decodedId = safeDecodeURIComponent(pathIdParts.join('/'));
+    if (decodedId === null) return null;
+
+    return parseShareTargetParts(
+      pathType,
+      decodedId,
+      readSearchParams(url.searchParams, ['target']),
+    );
   } catch {
     return null;
   }
-  const endpoint = matchShareWebEndpoint(url);
-  if (!endpoint) return null;
-
-  const pathname = url.pathname.replace(/\/$/, '');
-
-  const targetParam = readText(url.searchParams.get('target'));
-  if (targetParam) {
-    const target = parseCustomShareUrl(targetParam);
-    if (target) return target;
-  }
-
-  const queryTarget = parseShareTargetParts(
-    url.searchParams.get('type'),
-    url.searchParams.get('id'),
-    readSearchParams(url.searchParams, ['type', 'id', 'target']),
-  );
-  if (queryTarget) return queryTarget;
-
-  const pathRest = pathname.slice(endpoint.path.length).replace(/^\/+/, '');
-  const [pathType, ...pathIdParts] = pathRest.split('/').filter(Boolean);
-  if (!pathType || pathIdParts.length === 0) return null;
-
-  return parseShareTargetParts(
-    pathType,
-    decodeURIComponent(pathIdParts.join('/')),
-    readSearchParams(url.searchParams, ['target']),
-  );
 };
 
-export const parseShareUrl = (value: string): ShareTarget | null =>
-  parseCustomShareUrl(value) || parseShareWebUrl(value);
+/** `parseShareUrl` 的总兜底：外部输入（协议链接、argv、分享页）解析永不抛错（P1-8）。 */
+export const parseShareUrl = (value: string): ShareTarget | null => {
+  try {
+    return parseCustomShareUrl(value) || parseShareWebUrl(value);
+  } catch {
+    return null;
+  }
+};
 
 export const isShareUrl = (value: string): boolean => parseShareUrl(value) !== null;
 
 export const extractShareTarget = (value: string): ShareTarget | null => {
-  const text = readText(value);
-  if (!text) return null;
+  try {
+    const text = readText(value);
+    if (!text) return null;
 
-  const directTarget = parseShareUrl(text);
-  if (directTarget) return directTarget;
+    const directTarget = parseShareUrl(text);
+    if (directTarget) return directTarget;
 
-  const candidates = text.match(/yanmusic:\/\/[^\s<>"'`]+|https?:\/\/[^\s<>"'`]+/gi) ?? [];
-  for (const candidate of candidates) {
-    const target = parseShareUrl(candidate);
-    if (target) return target;
+    const candidates = text.match(/yanmusic:\/\/[^\s<>"'`]+|https?:\/\/[^\s<>"'`]+/gi) ?? [];
+    for (const candidate of candidates) {
+      const target = parseShareUrl(candidate);
+      if (target) return target;
+    }
+
+    return null;
+  } catch {
+    return null;
   }
-
-  return null;
 };
 
 export const buildShareText = (target: ShareTarget): string => {

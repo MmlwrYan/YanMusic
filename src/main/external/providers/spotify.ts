@@ -1,8 +1,34 @@
 import type { ExternalPlaylist, ExternalTrack } from '../../../shared/external';
 import type { ExternalProvider } from '../types';
+import { extractFirstHttpUrl, hostLikeInputHost, isAllowedHostname } from '../inputPolicy.ts';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+/**
+ * 输入来源白名单（MS-P1-4 同类审计）：只看解析后的 hostname 与 `/playlist/` 路径。
+ * 该 provider 只抓固定 embed 地址（open.spotify.com），不抓用户输入 URL。
+ */
+const SPOTIFY_INPUT_DOMAINS = ['open.spotify.com'] as const;
+
+const isSpotifyInput = (input: string): boolean => {
+  const trimmed = String(input ?? '').trim();
+  // `spotify:playlist:<id>` URI 不是 URL，单独放行（ID 合法性由 resolve 校验）
+  if (/^spotify:playlist:/i.test(trimmed)) return true;
+  const url = extractFirstHttpUrl(trimmed);
+  if (url) {
+    return (
+      isAllowedHostname(url.hostname, SPOTIFY_INPUT_DOMAINS) &&
+      url.pathname.startsWith('/playlist/')
+    );
+  }
+  const host = hostLikeInputHost(trimmed);
+  return (
+    host !== null &&
+    isAllowedHostname(host, SPOTIFY_INPUT_DOMAINS) &&
+    /^open\.spotify\.com\/playlist\//i.test(trimmed)
+  );
+};
 
 /**
  * 从用户输入中提取 Spotify playlist ID
@@ -75,9 +101,9 @@ const pickCover = (coverArt?: SpotifyEntity['coverArt']): string | undefined => 
 
 export const spotifyProvider: ExternalProvider = {
   id: 'spotify',
-  canHandle: (input: string) => /open\.spotify\.com\/playlist|spotify:playlist:/.test(input),
+  canHandle: isSpotifyInput,
   resolve: async (req, ctx): Promise<ExternalPlaylist> => {
-    const id = extractPlaylistId(req.input);
+    const id = extractPlaylistId(String(req?.input ?? ''));
 
     // 通过 embed 端点获取歌单数据（无需认证，返回 __NEXT_DATA__）
     const url = `https://open.spotify.com/embed/playlist/${id}`;

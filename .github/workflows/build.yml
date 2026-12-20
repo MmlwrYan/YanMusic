@@ -20,26 +20,44 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # v2.0.1（NB-01/NB-02）：electron-builder 的更新 feed 命名与架构无关 ——
+        #   Windows 无论 x64/arm64 都写 `release/latest.yml`；
+        #   macOS   无论 arm64/x64 都写 `release/latest-mac.yml`；
+        #  只有 Linux 按架构分 `latest-linux.yml` / `latest-linux-arm64.yml`。
+        # 若两腿都直接上传同名 feed，`download-artifact` 合并到同一目录时后到者覆盖先到者：
+        #   · Windows arm64 拿到只含 x64 安装包的 `latest.yml` → 下错架构；
+        #   · macOS x64 的 feed 整份丢失 → MacUpdater 过滤后找不到 zip。
+        # 因此有 feed 的腿把本腿 feed 复制成**唯一中间名**再上传（update_feed_source →
+        # update_feed_artifact），由 release job 的 scripts/merge-release-update-feeds.mjs
+        # 合并成同时包含双架构 `files` 的最终 `latest.yml` / `latest-mac.yml`。
+        # Linux 的 feed 天然按架构命名，不参与合并（update_feed_source 显式留空）。
         include:
           - os: macos-14
             rust_target: aarch64-apple-darwin
             electron_builder_args: ''
             artifact_name: YanMusic-macOS-arm64
+            update_feed_source: release/latest-mac.yml
+            update_feed_artifact: release/latest-mac-arm64.yml
             artifact_glob: |
               release/YanMusic-*.zip
               release/YanMusic-*.dmg
-              release/latest-mac.yml
+              release/latest-mac-arm64.yml
           - os: macos-15-intel
             rust_target: x86_64-apple-darwin
             electron_builder_args: '--mac --x64'
             artifact_name: YanMusic-macOS-x64
+            update_feed_source: release/latest-mac.yml
+            update_feed_artifact: release/latest-mac-x64.yml
             artifact_glob: |
               release/YanMusic-*.zip
               release/YanMusic-*.dmg
+              release/latest-mac-x64.yml
           - os: ubuntu-22.04
             rust_target: ''
             electron_builder_args: ''
             artifact_name: YanMusic-Linux-x64
+            update_feed_source: ''
+            update_feed_artifact: ''
             artifact_glob: |
               release/YanMusic-*.AppImage
               release/YanMusic-*.deb
@@ -52,6 +70,8 @@ jobs:
             rust_target: ''
             electron_builder_args: '--linux --arm64'
             artifact_name: YanMusic-Linux-arm64
+            update_feed_source: ''
+            update_feed_artifact: ''
             artifact_glob: |
               release/YanMusic-*.AppImage
               release/YanMusic-*.deb
@@ -64,15 +84,20 @@ jobs:
             rust_target: ''
             electron_builder_args: '--win --x64'
             artifact_name: YanMusic-Windows-x64
+            update_feed_source: release/latest.yml
+            update_feed_artifact: release/latest-win-x64.yml
             artifact_glob: |
               release/YanMusic-*-Windows-Setup-x64.exe
-              release/latest.yml
+              release/latest-win-x64.yml
           - os: windows-11-arm
             rust_target: ''
             electron_builder_args: '--win --arm64'
             artifact_name: YanMusic-Windows-arm64
+            update_feed_source: release/latest.yml
+            update_feed_artifact: release/latest-win-arm64.yml
             artifact_glob: |
               release/YanMusic-*-Windows-Setup-arm64.exe
+              release/latest-win-arm64.yml
 
     steps:
       - name: Checkout code
@@ -575,6 +600,40 @@ jobs:
           pnpm exec vue-tsc --noEmit && pnpm exec vite build
           pnpm exec electron-builder ${{ matrix.electron_builder_args }} --publish never
 
+      - name: Stage update feed for release merge
+        # v2.0.1（NB-01/NB-02）：把本腿生成的同名 feed 复制成**唯一中间名**再上传。
+        # 原因见 matrix.include 的说明：Windows/macOS 的两条腿会写同名 feed，直接上传
+        # 会在 download-artifact 合并时互相覆盖。合并与校验由 release job 的
+        # scripts/merge-release-update-feeds.mjs 负责（只依赖 Node 内置模块）。
+        # Linux 腿的 update_feed_source 为空，跳过本步骤（feed 已按架构命名）。
+        if: matrix.update_feed_source != ''
+        shell: bash
+        run: |
+          set -e
+          SOURCE="${{ matrix.update_feed_source }}"
+          TARGET="${{ matrix.update_feed_artifact }}"
+          if [ -z "$SOURCE" ] || [ -z "$TARGET" ]; then
+            echo "ERROR: matrix 缺少 update_feed_source / update_feed_artifact"
+            exit 1
+          fi
+          if [ "$SOURCE" = "$TARGET" ]; then
+            echo "ERROR: 中间 feed 名不能与源 feed 同名：$SOURCE"
+            exit 1
+          fi
+          if [ ! -f "$SOURCE" ]; then
+            echo "ERROR: 未找到本腿生成的更新 feed：$SOURCE"
+            echo "=== release/ 下的 latest*.yml ==="
+            find release -maxdepth 1 -name 'latest*.yml' -print || true
+            exit 1
+          fi
+          if [ -e "$TARGET" ]; then
+            echo "ERROR: 中间 feed 已存在：$TARGET（不应由其它步骤产出）"
+            exit 1
+          fi
+          cp "$SOURCE" "$TARGET"
+          echo "staged $SOURCE -> $TARGET"
+          ls -l "$TARGET"
+
       - name: Check first-screen bundle size
         # V4-03（v1.4.0）：把首屏体积守卫**接进 CI**。
         #
@@ -822,7 +881,22 @@ jobs:
 
       - name: List downloaded artifacts
         # 不带 `-maxdepth`：需要看到**任何深度**的意外文件（上一次事故就藏在第 4 层）。
+        # 注：此步在合并 feed 之前执行，所以会看到 4 个中间 feed（共 24 个文件）；
+        # 合并步骤会删掉它们，最终仍是 22 个发布产物。
         run: find release-artifacts -type f | sort
+
+      - name: Merge update feeds for all architectures
+        # v2.0.1（NB-01/NB-02/NB-15）：把各腿上传的唯一中间 feed 合并成最终
+        # `latest.yml` / `latest-mac.yml`（`files` 同时包含 x64 与 arm64 条目），
+        # 并删除中间文件，使发布产物仍是 22 个（18 平台产物 + 4 元数据）。
+        #   · Windows：NsisUpdater 的 `findFile(files, "exe")` 按 `process.arch` 选 exe；
+        #   · macOS：MacUpdater 的 `filterFilesForArch` 按架构筛 zip/dmg。
+        # 脚本只用 Node 内置模块（release job 不安装依赖）。缺中间 feed / 重复条目 /
+        # 架构错位 / 版本不一致 / 产物 sha512 或 size 不符都会直接失败（fail-closed），
+        # 不会写出半成品，也不会删除中间文件。
+        # 位置：必须在下载产物之后、清单守卫之前 —— 清单守卫校验的是合并后的 22 个产物。
+        shell: bash
+        run: node scripts/merge-release-update-feeds.mjs release-artifacts --version="${GITHUB_REF_NAME}"
 
       - name: Check release artifact manifest
         # v1.4.1（R-2）：发布产物**清单守卫** —— 这是 v1.4.0 发布事故补上的最后一道网。
@@ -886,8 +960,16 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           overwrite_files: true
+          # v2.0.1（NB-01/NB-02 的发布身份要求）：Release 必须由 MmlwrYan 发布。
+          # 用默认 GITHUB_TOKEN 建出来的 Release 作者是 `github-actions[bot]`；
+          # 仓库 secret `RELEASE_TOKEN` 存 MmlwrYan 的 PAT（需 contents: write）。
+          # 未配置该 secret 时回退 `GITHUB_TOKEN`，保持旧行为、不阻断发布。
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 兼容 action 的不同读取方式：有的版本读 `token` 输入，有的读 `GITHUB_TOKEN`
+          # 环境变量 —— 两处都指向同一个「RELEASE_TOKEN 优先、GITHUB_TOKEN 兜底」的值，
+          # 避免出现「传了 token 输入但 action 仍用 env 里的 bot token」而作者不对。
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Verify published release assets
         # v1.4.2（R-2 加固）：**发布后**再校验一次 —— 因为「上传前目录通过」不等于「发布结果正确」。

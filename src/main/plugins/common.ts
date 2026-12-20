@@ -137,10 +137,69 @@ export const BLOCKED_PLUGIN_PROCESS_ENV_KEYS = new Set([
   'LD_PRELOAD',
 ]);
 
-export const normalizePluginId = (value: unknown) =>
-  String(value ?? '')
-    .trim()
-    .replace(/[^a-zA-Z0-9._-]/g, '');
+export const PLUGIN_ID_MAX_LENGTH = 64;
+const PLUGIN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const WINDOWS_RESERVED_PLUGIN_ID_PATTERN = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
+/**
+ * 插件 ID 严格校验（P1-4，v2.0.1）。
+ *
+ * 插件 ID 同时是身份、SQLite 子目录名、卸载目标目录名与 KV 前缀。旧实现只做“删掉非法字符”
+ * 的归一化（`normalizePluginId`），于是 `.` / `..` 被原样保留、`a/b` 被静默改成 `ab`：
+ * `manifest.id = ".."` 时 `join(userData, 'plugin-sqlite', '..')` 会折叠到 `userData`，
+ * 打开应用主库甚至 `rmSync(userData)` 都成为可能。
+ *
+ * 这里给出**用于身份/路径的严格口径**：非空、≤64、仅 `[A-Za-z0-9._-]`、以字母数字开头、
+ * 禁止首尾点、连续点、路径分隔符、NUL 与 Windows 保留设备名。
+ * 返回空串表示合法；否则返回可直接展示的中文错误信息。
+ */
+export const getPluginIdValidationError = (value: unknown, label = '插件 ID'): string => {
+  if (typeof value !== 'string') return `${label} 必须是字符串`;
+  if (value !== value.trim()) return `${label} 不能包含首尾空白`;
+  if (!value) return `${label} 不能为空`;
+  if (value.length > PLUGIN_ID_MAX_LENGTH) {
+    return `${label} 不能超过 ${PLUGIN_ID_MAX_LENGTH} 个字符`;
+  }
+  if (value.includes('\0')) return `${label} 不能包含空字符`;
+  if (value.includes('/') || value.includes('\\')) return `${label} 不能包含路径分隔符`;
+  if (value === '.' || value === '..') return `${label} 不能是 "." 或 ".."`;
+  if (value.startsWith('.') || value.endsWith('.')) return `${label} 不能以点开头或结尾`;
+  if (value.includes('..')) return `${label} 不能包含连续的 ".."`;
+  if (!PLUGIN_ID_PATTERN.test(value)) {
+    return `${label} 只能包含字母、数字、点、下划线和短横线，且必须以字母或数字开头`;
+  }
+  if (WINDOWS_RESERVED_PLUGIN_ID_PATTERN.test(value)) {
+    return `${label} 不能使用 Windows 保留设备名`;
+  }
+  return '';
+};
+
+/** 插件 ID 是否严格合法（用于身份/路径/安装/卸载等安全主体）。 */
+export const isValidPluginId = (value: unknown): value is string =>
+  getPluginIdValidationError(value) === '';
+
+/**
+ * 宽松归一化（兼容旧调用方：窗口 id、失败记录、历史 KV 键等）。
+ *
+ * 与严格校验的区别：仍会删掉 `[A-Za-z0-9._-]` 之外的字符（如空格），因此**不能**拿它做
+ * 安全校验；安全主体请用 `getPluginIdValidationError` / `isValidPluginId`。
+ *
+ * 但即使宽松路径也不再接受以下输入（否则会重新打开 P1-2 / P1-4 的绕过面）：
+ * - 非字符串（旧实现 `String(value ?? '')` 会把 `['plugin.victim']` 拼成 `plugin.victim`）；
+ * - 空串、`.`、`..`、首尾点、连续点；
+ * - 路径分隔符 / NUL（旧实现会静默删掉字符，`a/b` 变成 `ab`，归一化造成身份碰撞）。
+ */
+export const normalizePluginId = (value: unknown): string => {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (/[\\/\0]/.test(trimmed)) return '';
+  const filtered = trimmed.replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!filtered || filtered.startsWith('.') || filtered.endsWith('.') || filtered.includes('..')) {
+    return '';
+  }
+  return filtered;
+};
 
 export const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, value));

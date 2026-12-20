@@ -20,6 +20,7 @@ import type {
 import { getNativeStorage } from './storage/native';
 import { findBlockedSqlKeyword } from '../shared/pluginSqlSafety';
 import { isPathInsideRoot } from '../shared/pathBoundary';
+import { isDirectChildDirectory, resolvePluginSubdirectory } from './plugins/safePath';
 import log from './logger';
 
 const PLUGIN_SQLITE_ROOT = 'plugin-sqlite';
@@ -64,8 +65,23 @@ const normalizeDatabaseName = (name?: string) => {
   return normalized;
 };
 
-const getPluginSqliteRoot = (pluginId: string) =>
-  join(app.getPath('userData'), PLUGIN_SQLITE_ROOT, pluginId);
+const getPluginSqliteBase = () => join(app.getPath('userData'), PLUGIN_SQLITE_ROOT);
+
+/**
+ * P1-4（v2.0.1）：SQLite 根目录只允许是 `<userData>/plugin-sqlite/<严格合法的 pluginId>`。
+ *
+ * 旧实现 `join(userData, 'plugin-sqlite', pluginId)` 在 `pluginId = '..'` 时会折叠成
+ * `userData`，随后 `assertDatabasePathInsideRoot` 又以“折叠后的根”为边界自证，
+ * 于是 `name = 'YanMusic'` 直接打开应用主库；`deletePluginSqliteDatabases('..')`
+ * 更会 `rmSync(userData, { recursive: true })`。这里把校验前移到根目录解析：
+ * 非法 ID 直接抛错，且结果必须是 `plugin-sqlite` 的直接子目录。
+ */
+const getPluginSqliteRoot = (pluginId: string) => {
+  const base = resolve(getPluginSqliteBase());
+  const root = resolvePluginSubdirectory(base, pluginId, '插件 ID');
+  if (!isDirectChildDirectory(base, root)) throw new Error('插件 SQLite 根目录非法');
+  return root;
+};
 
 /**
  * M-5 修复（v1.2.4）：纵深防御 —— 打开的数据库路径必须**落在插件自己的根目录内**。
@@ -84,12 +100,14 @@ const getPluginSqliteRoot = (pluginId: string) =>
  */
 const assertDatabasePathInsideRoot = (pluginId: string, databasePath: string) => {
   const root = resolve(getPluginSqliteRoot(pluginId));
-  if (!isPathInsideRoot(root, resolve(databasePath))) {
+  const resolved = resolve(databasePath);
+  // “根内”之外再加“直接子文件”断言：数据库文件必须恰在插件自己的根目录下，
+  // 不允许子目录/兄弟目录/折叠后的父目录（P1-4）。
+  if (!isPathInsideRoot(root, resolved) || !isDirectChildDirectory(root, resolved)) {
     throw new Error('SQLite 数据库路径超出插件目录');
   }
 
   // 对已存在的路径再做一次 realpath 比对，避免符号链接把落点引到根目录之外。
-  const resolved = resolve(databasePath);
   if (existsSync(resolved)) {
     const real = realpathSync(resolved);
     const realRoot = existsSync(root) ? realpathSync(root) : root;
@@ -416,8 +434,16 @@ export const deletePluginSqliteDatabase = (
 };
 
 export const deletePluginSqliteDatabases = (pluginId: string) => {
+  const base = resolve(getPluginSqliteBase());
+  // P1-4：只允许删除 `<userData>/plugin-sqlite/<合法 pluginId>` 这个直接子目录。
+  // `pluginId = '..'` / `'.'` 在 getPluginSqliteRoot 中已被拒绝；这里再断言一次，
+  // 确保即使未来有人改动根解析，也不会把 rmSync 指向 userData 或整个 plugin-sqlite。
+  const root = getPluginSqliteRoot(pluginId);
+  if (!isDirectChildDirectory(base, root)) {
+    throw new Error('插件 SQLite 目录非法，拒绝删除');
+  }
   closePluginSqliteDatabases(pluginId);
-  rmSync(getPluginSqliteRoot(pluginId), { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true });
 };
 
 app.once('before-quit', () => closePluginSqliteDatabases());

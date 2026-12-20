@@ -1,6 +1,6 @@
 import { ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import log, { isDiagnosticModeActive } from '../logger';
-import { observeIpcCall } from './permissions';
+import { describeIpcRejection, observeIpcCall } from './permissions';
 
 type IpcHandler = (event: IpcMainInvokeEvent, ...args: any[]) => Promise<any> | any;
 type IpcListener = (event: IpcMainEvent, ...args: any[]) => void;
@@ -52,17 +52,18 @@ class IpcRegistry {
     }
     this.handlers.set(channel, handler);
     ipcMain.handle(channel, async (event, ...args) => {
-      // IMP-01 观测（只记录不拒绝）：判定「该窗口是否应有权调用该通道」并采样写日志。
-      // 默认永不拒绝；只有显式设置 IPC_PERMISSION_STRICT 时才会抛错（本轮不得开启）。
+      // IMP-01 观测 + 2.0.1 范围强制：判定「该窗口是否应有权调用该通道」并采样写日志。
+      // - 默认（strict 关闭）：非 plugin-window 窗口永不拒绝；
+      // - 已登记 plugin-window 发送方：allowed=false 时 `rejected`，此处抛错拒绝（D/E）；
+      // - 显式设置 IPC_PERMISSION_STRICT 时所有窗口都会抛错（默认关闭）。
       const observation = observeIpcCall({
         channel,
         url: event.senderFrame?.url,
         webContentsId: event.sender?.id,
       });
       if (observation.rejected) {
-        throw new Error(
-          `[IPC] channel "${channel}" is not permitted for page ${observation.page} (strict mode)`,
-        );
+        // 文案由 permissions.ts 的纯函数按 rejectedBy 生成（plugin-window 强制 / strict）。
+        throw new Error(describeIpcRejection(observation));
       }
       // P-3：发送方身份守卫（插件域安装时才有）。契约违规**可抛回调用方**。
       if (ipcSenderGuard) {
@@ -107,15 +108,23 @@ class IpcRegistry {
     }
     // 包裹计时：listener 是同步执行的，整段都占用主线程。仅诊断模式开启时计时。
     const wrapped: IpcListener = (event, ...args) => {
-      // IMP-01 观测（只记录不拒绝），与 handler 路径一致
+      // IMP-01 观测 + 2.0.1 范围强制，与 handler 路径一致
       const observation = observeIpcCall({
         channel,
         url: event.senderFrame?.url,
         webContentsId: event.sender?.id,
       });
       if (observation.rejected) {
-        // 严格模式（默认关闭）：listener 路径无法向调用方抛错，只记录并丢弃本次调用
-        log.error('[IPC] listener blocked by strict permission mode', { channel });
+        // listener 路径无法向调用方抛错，只记录并丢弃本次调用。
+        // 拒绝来源可能是 2.0.1 的 plugin-window 强制，也可能是 strict 模式（默认关闭）。
+        log.error('[IPC] listener blocked by permission enforcement', {
+          channel,
+          page: observation.page,
+          kinds: observation.kinds,
+          scope: observation.scope,
+          rejectedBy: observation.rejectedBy,
+          reason: describeIpcRejection(observation),
+        });
         return;
       }
       // P-3：发送方身份守卫。listener 路径同样**无法抛回**，故记录并丢弃本次调用

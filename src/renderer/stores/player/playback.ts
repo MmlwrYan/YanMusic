@@ -17,6 +17,7 @@ import {
   findPlayableIndex,
   findTrackById,
 } from './utils';
+import { createPlaybackHistoryGate } from './historyGate';
 import type { PlaybackSourceKind, ResolvedAudioSource } from './types';
 
 export const createPlaybackManager = (
@@ -30,7 +31,25 @@ export const createPlaybackManager = (
   showPlaybackNotice: (code: string, track?: Song | null) => void,
   clearPlaybackNotice: (trackId?: string | number | null) => void,
 ) => {
+  // 本地历史 / 听歌档案写入闸门（AE-P0-1）：只有播放真正产生进度后才记录一次；
+  // 进入失败态后本次尝试不再记录。详见 ./historyGate.ts。
+  const historyGate = createPlaybackHistoryGate<Song>({
+    record: (song) => {
+      state.historyLocalRecorded = true;
+      void useHistoryStore().recordPlay(song);
+      // 听歌档案：与本地历史同一时机采集一次，仅写本地 KV（pinia:musicJournal），
+      // 不上报、不依赖登录态。recordPlay 内部对非法输入静默忽略，不影响播放。
+      useMusicJournalStore().recordPlay(song);
+    },
+  });
+
+  /** 真实播放进度到达（store 的首个有效 timeUpdate）时调用：每首每次尝试恰好记录一次 */
+  const markPlaybackStarted = () => historyGate.markStarted(state.currentTrackId);
+
   const applyFailedPlaybackState = (options?: { keepResolvedSource?: boolean }) => {
+    // 失败态一旦成立，本次播放尝试不得再写历史/听歌档案；同时让延迟返回的 playTrack
+    // 续写（engine.play() 的 15s file-ready 超时）不再把失败曲目改回「正在播放」。
+    historyGate.markFailed(state.currentTrackId);
     state.isLoading = false;
     state.isPlaying = false;
     state.currentTime = 0;
@@ -308,15 +327,6 @@ export const createPlaybackManager = (
   ) => {
     const requestSeq = ++state.playbackRequestSeq;
     state.historyLocalRecorded = false;
-    const recordLocalHistoryOnce = (song: Song) => {
-      if (requestSeq !== state.playbackRequestSeq) return;
-      if (state.historyLocalRecorded) return;
-      state.historyLocalRecorded = true;
-      void useHistoryStore().recordPlay(song);
-      // 听歌档案：与本地历史同一时机采集一次，仅写本地 KV（pinia:musicJournal），
-      // 不上报、不依赖登录态。recordPlay 内部对非法输入静默忽略，不影响播放。
-      useMusicJournalStore().recordPlay(song);
-    };
     const sourceList = playlist
       ? toRawSongList(playlist)
       : (playlistStore.activeQueue?.songs ?? playlistStore.defaultList);
@@ -334,9 +344,12 @@ export const createPlaybackManager = (
 
     if (!isPlayableSong(track)) {
       state.lastError = 'track-not-playable';
-      state.currentTrackSnapshot = toRawSong(track);
+      const failedSnapshot = toRawSong(track);
+      state.currentTrackSnapshot = failedSnapshot;
       state.currentTrackId = resolvedId;
       state.currentPlaylist = sourceList;
+      // 失败的播放尝试：闸门进入失败态，后续即便有迟到进度也不写历史/听歌档案
+      historyGate.begin({ requestSeq, trackId: resolvedId, song: failedSnapshot });
       showPlaybackNotice('track-not-playable', track);
       applyFailedPlaybackState();
       if (settingStore.autoNext && sourceList.length > 0) {
@@ -368,6 +381,8 @@ export const createPlaybackManager = (
       null;
     const snapshot = toRawSong(track);
     state.currentTrackSnapshot = snapshot;
+    // 开启本次播放尝试：历史/听歌档案只在真实播放进度到达后记录（见 markPlaybackStarted）
+    historyGate.begin({ requestSeq, trackId: resolvedId, song: snapshot });
     historyManager.resetHistoryUploadState(track);
     state.currentPlaylist = sourceList;
     playlistStore.updateQueueCurrentTrack(
@@ -471,10 +486,11 @@ export const createPlaybackManager = (
         }
       }
       if (requestSeq !== state.playbackRequestSeq) return;
-
-      // 在 engine.play() 成功后立即记录本地历史，使用闭包捕获的 snapshot
-      // 避免因 mpv end-file 事件竞态导致 state.currentTrackSnapshot 被下一首覆盖
-      recordLocalHistoryOnce(snapshot);
+      // 加载/解码失败后，engine.play() 可能在 file-ready 超时（15s）后才 resolve；
+      // 此时失败态已由 error 处理写入，本次续写必须到此为止，不能把失败曲目改回
+      // 「正在播放」，也不能清掉已排定的自动切歌。历史/听歌档案不在此处记录：
+      // 由 store 在首个真实播放进度到达时调用 markPlaybackStarted 恰好记一次。
+      if (historyGate.isFailed()) return;
 
       state.isLoading = false;
       state.autoNextAttempts = 0;
@@ -495,6 +511,10 @@ export const createPlaybackManager = (
       if (await tryNextAudioCandidate({ reason: 'play-track-failed', trackId: resolvedId })) {
         return;
       }
+      // 回退期间用户已切歌：旧曲目的失败不得覆盖新曲目的状态，也不得把新曲目的
+      // 历史写入闸门置为失败态（否则新曲目即使正常播放也不会写历史）。
+      if (requestSeq !== state.playbackRequestSeq) return;
+      if (String(state.currentTrackId ?? '') !== resolvedId) return;
       state.lastError = 'playback-failed';
       showPlaybackNotice('playback-failed', track);
       applyFailedPlaybackState({ keepResolvedSource: true });
@@ -838,6 +858,9 @@ export const createPlaybackManager = (
     const sourceQueueId =
       state.currentSourceQueueId ?? playlistStore.activeQueue?.id ?? playlistStore.activeQueueId;
     clearAutoNextTimer();
+    // 停止播放后清除本次尝试的历史写入闸门，避免迟到的进度事件写入历史
+    historyGate.clear();
+    state.historyLocalRecorded = false;
     state.autoNextAttempts = 0;
     state.autoNextSourceTrackId = null;
     state.currentTrackSnapshot = null;
@@ -1006,6 +1029,7 @@ export const createPlaybackManager = (
 
   return {
     applyFailedPlaybackState,
+    markPlaybackStarted,
     clearAutoNextTimer,
     skipToNextAfterFailure,
     scheduleAutoNext,

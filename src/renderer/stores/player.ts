@@ -6,7 +6,7 @@ import { useSettingStore } from './setting';
 import { useToastStore } from './toast';
 import { useUserStore } from './user';
 import logger from '@/utils/logger';
-import { PlayerEngine, type PlayerEngineEvents } from '@/utils/player';
+import { PlayerEngine, getPlaybackErrorDetail, type PlayerEngineEvents } from '@/utils/player';
 import type { Song } from '@/models/song';
 
 import { createPlayerState } from './player/state';
@@ -494,6 +494,9 @@ export const usePlayerStore = defineStore(
           state.seekTargetTime = null;
           state.currentTime = currentTime;
           state.currentTimeUpdatedAt = Date.now();
+          // 真实播放进度到达 = 播放确认开始：此时才写本地历史/听歌档案（每次播放尝试恰好一次）。
+          // 加载/解码失败（END_FILE(error) → error 事件）在此之前已进入失败态，不会记录。
+          if (currentTime > 0) playbackManager.markPlaybackStarted();
           const now = Date.now();
           if (now - lastEventTimeUpdate >= EVENT_TIMEUPDATE_MS) {
             lastEventTimeUpdate = now;
@@ -554,8 +557,8 @@ export const usePlayerStore = defineStore(
           settingStore.syncPreventSleep(true);
           engine.updateMediaPlaybackState(buildMediaState(state));
           emitPlayerEvent('play');
-          // 本地历史记录已在 playback.ts 的 playTrack 中调用
-          // 此处不再重复调用，避免同一首歌被记录两次
+          // 本地历史/听歌档案改由「首个真实播放进度到达」触发（timeUpdate → markPlaybackStarted），
+          // 不在 play 事件（state-change 可能先于/独立于真实加载）里记录，避免失败曲目被误记。
         },
         pause: () => {
           state.isPlaying = false;
@@ -564,16 +567,28 @@ export const usePlayerStore = defineStore(
           emitPlayerEvent('pause');
         },
         error: (event) => {
-          if (event && !event.isTrusted && !(event as any)?.detail) return;
+          // AE-P0-1：旧守卫 `!event.isTrusted && !event.detail` 会把 PlayerEngine 唯一的
+          // 失败事件（new Event('error')，无 detail）整条吞掉。现在 PlayerEngine 统一派发
+          // 带 detail 的 CustomEvent，由 getPlaybackErrorDetail 校验 detail；无 detail 的
+          // 合成事件仍被拒绝（受信任原生 error 事件保持旧兼容语义）。
+          const detail = getPlaybackErrorDetail(event);
+          if (!detail) return;
+          // 记录触发失败的曲目：错误处理期间若用户已切歌，旧曲目的失败不得覆盖新曲目状态
+          const failedTrackId = String(state.currentTrackId ?? '');
+          if (!failedTrackId) return;
           void (async () => {
             const triedFallback = await playbackManager.tryNextAudioCandidate({
-              reason: 'mpv-error',
+              reason: detail.reason ?? 'mpv-error',
               position: state.currentTime,
+              trackId: failedTrackId,
             });
             if (triedFallback) return;
+            if (String(state.currentTrackId ?? '') !== failedTrackId) return;
 
-            state.lastError = (event as any)?.type ?? 'playback-error';
+            state.lastError = detail.type || 'playback-error';
             showPlaybackNotice('playback-failed', state.currentTrackSnapshot);
+            // applyFailedPlaybackState 内部同时把历史写入闸门置为失败态（不写历史/听歌档案），
+            // 并让迟到的 playTrack 续写不再把失败曲目改回「正在播放」。
             playbackManager.applyFailedPlaybackState({ keepResolvedSource: true });
             settingStore.syncPreventSleep(false);
             if (settingStore.autoNext && state.currentPlaylist?.length)

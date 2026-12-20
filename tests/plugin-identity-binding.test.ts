@@ -8,11 +8,13 @@ import {
   PLUGIN_IDENTITY_CHANNELS,
   createPluginSenderGuard,
   evaluatePluginIdentity,
+  getUnknownSenderTotal,
   registerPluginSender,
   resetPluginSenderRegistryForTest,
   resetUnknownSenderCountersForTest,
   resolvePluginIdByWebContentsId,
   unregisterPluginSender,
+  type PluginIdentityInvalidClaimInfo,
   type PluginIdentityMismatchInfo,
   type PluginIdentityUnknownSenderInfo,
 } from '../src/main/plugins/senderIdentity.ts';
@@ -105,11 +107,11 @@ test('P-3：注册表按 webContentsId 反查插件身份，注销后失效', ()
   resetPluginSenderRegistryForTest();
 });
 
-test('P-3：evaluatePluginIdentity 的判定语义（四情形显式区分，唯一判定口径）', () => {
+test('P-3：evaluatePluginIdentity 的判定语义（五情形显式区分，唯一判定口径）', () => {
   // 1) 反查成功且一致 → 放行（正品插件的正常路径）
   assert.equal(evaluatePluginIdentity('plugin.a', 'plugin.a'), 'allow');
 
-  // 2) 反查成功但不一致 → 拒绝（本项要拦的冒充行为，唯一被拒的情形）
+  // 2) 反查成功但不一致 → 拒绝（本项要拦的冒充行为）
   assert.equal(
     evaluatePluginIdentity('plugin.a', 'plugin.b'),
     'mismatch',
@@ -124,12 +126,29 @@ test('P-3：evaluatePluginIdentity 的判定语义（四情形显式区分，唯
     '未知来源必须与「一致放行」区分开，否则无法统计「有多少次没能反查」',
   );
 
-  // 4) 声明值不是非空字符串 → 本校验不适用
+  // 4) 仅「未提供 pluginId」（undefined）才不适用（如可选参数的 plugins:failure:clear）
   assert.equal(evaluatePluginIdentity('plugin.a', undefined), 'not-applicable');
-  assert.equal(evaluatePluginIdentity('plugin.a', null), 'not-applicable');
-  assert.equal(evaluatePluginIdentity('plugin.a', ''), 'not-applicable');
-  assert.equal(evaluatePluginIdentity('plugin.a', 123), 'not-applicable');
-  assert.equal(evaluatePluginIdentity('plugin.a', ['plugin.a']), 'not-applicable');
+
+  // 5) P1-2（v2.0.1）：声明了 pluginId 但不是合法字符串 → invalid，必须拒绝。
+  //    旧实现把这一整类都判成 not-applicable 放行；下游 normalizePluginId 再用 String()
+  //    把 ['plugin.victim'] 拼成 'plugin.victim'，插件窗口即可冒充任意插件。
+  assert.equal(evaluatePluginIdentity('plugin.a', null), 'invalid');
+  assert.equal(evaluatePluginIdentity('plugin.a', ''), 'invalid');
+  assert.equal(evaluatePluginIdentity('plugin.a', '   '), 'invalid');
+  assert.equal(evaluatePluginIdentity('plugin.a', 123), 'invalid');
+  assert.equal(evaluatePluginIdentity('plugin.a', ['plugin.a']), 'invalid');
+  assert.equal(evaluatePluginIdentity('plugin.a', ['plugin.', 'a']), 'invalid');
+  assert.equal(evaluatePluginIdentity('plugin.a', { id: 'plugin.a' }), 'invalid');
+
+  // 归一化为空的路径穿越/非法 ID 同样 invalid —— 即使发送方未知也不得放行
+  assert.equal(evaluatePluginIdentity(null, '..'), 'invalid');
+  assert.equal(evaluatePluginIdentity(null, '.'), 'invalid');
+  assert.equal(evaluatePluginIdentity(null, 'a/b'), 'invalid');
+  assert.equal(evaluatePluginIdentity('plugin.a', '..'), 'invalid');
+
+  // 比较前双方做同一 normalizePluginId（与下游能力实现口径一致）
+  assert.equal(evaluatePluginIdentity('plugin.a', ' plugin.a '), 'allow');
+  assert.equal(evaluatePluginIdentity('plugin.a', 'plugin.a!'), 'allow');
 });
 
 test('P-3：createPluginSenderGuard 只对白名单通道生效，并回传拒绝原因', () => {
@@ -176,6 +195,79 @@ test('P-3：createPluginSenderGuard 只对白名单通道生效，并回传拒�
   assert.equal(mismatches.length, 1, '放行不得触发 mismatch 回调');
 
   resetPluginSenderRegistryForTest();
+});
+
+/**
+ * P1-2（v2.0.1）回归：数组/对象/数字/null 等非字符串 claimed pluginId 以及 `..` 等
+ * 归一化为空的声明必须被**拒绝**，不能再走旧实现的 `not-applicable` 放行。
+ *
+ * 复现（修复前直接加载真实模块）：
+ *   registerPluginSender(7, 'plugin.attacker');
+ *   guard({channel:'plugins:sqlite:delete', webContentsId:7, args:[['plugin.victim'],'main']})
+ *     → { ok: true }   // 旧行为
+ * 修复后 → { ok: false }，且不产生 unknown-sender 计数。
+ */
+test('P1-2：非字符串 / 非法 pluginId 必须被守卫拒绝（数组绕过回归）', () => {
+  resetPluginSenderRegistryForTest();
+  resetUnknownSenderCountersForTest();
+  registerPluginSender(7, 'plugin.attacker');
+
+  const invalidClaims: PluginIdentityInvalidClaimInfo[] = [];
+  const mismatches: PluginIdentityMismatchInfo[] = [];
+  const unknowns: PluginIdentityUnknownSenderInfo[] = [];
+  const guard = createPluginSenderGuard({
+    onInvalidClaim: (info) => invalidClaims.push(info),
+    onMismatch: (info) => mismatches.push(info),
+    onUnknownSender: (info) => unknowns.push(info),
+  });
+
+  const attackClaims: unknown[] = [
+    ['plugin.victim'],
+    ['plugin.', 'victim'],
+    123,
+    { toString: () => 'plugin.victim' },
+    null,
+    '',
+    '   ',
+    '..',
+    '.',
+    'plugin.victim/../../x',
+  ];
+  for (const claimed of attackClaims) {
+    const result = guard({
+      channel: 'plugins:sqlite:delete',
+      webContentsId: 7,
+      args: [claimed, 'main'],
+    });
+    assert.equal(
+      result.ok,
+      false,
+      `非法 pluginId 声明必须被拒（${Array.isArray(claimed) ? 'array' : typeof claimed}）`,
+    );
+    if (!result.ok) assert.match(result.error, /插件身份非法/);
+  }
+  assert.equal(invalidClaims.length, attackClaims.length, '每次非法声明都应回调一次观测');
+  assert.equal(invalidClaims[0].claimedType, 'array');
+  assert.equal(mismatches.length, 0, '非法声明不是 mismatch，不得混入冒充统计');
+  assert.equal(unknowns.length, 0, '非法声明不是 unknown-sender，不得放行或计入');
+  assert.equal(getUnknownSenderTotal(), 0, '非法声明不得计入未知来源');
+
+  // 未登记发送方（= 主窗口来源）同样不能借非字符串声明绕过：invalid 优先于 unknown-sender。
+  const fromUnknown = guard({
+    channel: 'plugins:data:set',
+    webContentsId: 999,
+    args: [['plugin.victim'], 'k', 1],
+  });
+  assert.equal(fromUnknown.ok, false, '未登记发送方 + 数组合法声明也必须拒绝');
+  const traversalFromUnknown = guard({
+    channel: 'plugins:sqlite:open',
+    webContentsId: 999,
+    args: ['..', { name: 'YanMusic' }],
+  });
+  assert.equal(traversalFromUnknown.ok, false, '未登记发送方 + ".." 也必须拒绝');
+
+  resetPluginSenderRegistryForTest();
+  resetUnknownSenderCountersForTest();
 });
 
 // ── 源码守卫：白名单与真实注册双向一致 ──────────────────────────────────
@@ -237,5 +329,19 @@ test('P-3：白名单不得含「首参不是 pluginId」的通道（防误拒�
     '以下通道在白名单中，但其注册签名的首参并非 pluginId —— ' +
       '若其首参是别的字符串（如 key/sourceId），校验会拿它去比对 sender 归属，**可能误拒正品插件**。' +
       '请从白名单移除，或修正该通道的入参语义',
+  );
+});
+
+test('P1-2：IPC 注册处必须安装守卫并接上非法声明审计出口（源码接线）', () => {
+  const source = readFileSync(path.join(repoRoot, 'src/main/ipc/plugins.ts'), 'utf8');
+  assert.match(
+    source,
+    /setIpcSenderGuard\(\s*createPluginSenderGuard\(\{/,
+    '必须安装插件发送方身份守卫',
+  );
+  assert.match(
+    source,
+    /onInvalidClaim:\s*\(info\)\s*=>\s*\{[\s\S]{0,220}?log\.error\(/,
+    '非法声明必须接审计日志出口（否则数组绕过尝试不可观测）',
   );
 });

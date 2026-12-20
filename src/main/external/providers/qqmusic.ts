@@ -1,5 +1,31 @@
 import type { ExternalPlaylist } from '../../../shared/external';
 import type { ExternalProvider } from '../types';
+import {
+  extractFirstHttpUrl,
+  hostLikeInputHost,
+  isAllowedHostname,
+  normalizeHostname,
+} from '../inputPolicy.ts';
+
+/**
+ * 输入来源白名单（MS-P1-4 同类审计）：只看解析后的 hostname。
+ * 该 provider 只抓固定模板地址（c.y.qq.com），不抓用户输入 URL；这里收口的是
+ * 来源识别，避免 `/y\.qq\.com|qq\.com\/n\/ryqq/` 整串正则把 `?x=y.qq.com` 之类误判为 QQ 音乐。
+ */
+const QQ_INPUT_DOMAINS = ['y.qq.com'] as const;
+
+const isQqInput = (input: string): boolean => {
+  const url = extractFirstHttpUrl(input);
+  if (url) {
+    if (isAllowedHostname(url.hostname, QQ_INPUT_DOMAINS)) return true;
+    // 兼容无子域的旧式 `qq.com/n/ryqq/...` 路径
+    return normalizeHostname(url.hostname) === 'qq.com' && /^\/n\/ryqq(?:\/|$)/.test(url.pathname);
+  }
+  const host = hostLikeInputHost(input);
+  if (host === null) return false;
+  if (isAllowedHostname(host, QQ_INPUT_DOMAINS)) return true;
+  return host === 'qq.com' && /^qq\.com\/n\/ryqq(?:[/?#]|$)/i.test(input.trim());
+};
 
 const ID_PATTERNS: RegExp[] = [
   /y\.qq\.com\/n\/ryqq\/playlist\/(\d+)/i,
@@ -27,11 +53,9 @@ const normalizeArtist = (singers: unknown): string => {
 
 export const qqmusicProvider: ExternalProvider = {
   id: 'qqmusic',
-  canHandle: (input: string) => {
-    return /y\.qq\.com|qq\.com\/n\/ryqq/.test(input);
-  },
+  canHandle: isQqInput,
   resolve: async (_req, ctx): Promise<ExternalPlaylist> => {
-    const id = extractId(_req.input);
+    const id = extractId(String(_req?.input ?? ''));
     if (!id) throw new Error('未能从输入中识别 QQ 音乐歌单 ID');
 
     const url =

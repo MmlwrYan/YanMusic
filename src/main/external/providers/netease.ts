@@ -1,5 +1,37 @@
 import type { ExternalPlaylist, ExternalTrack } from '../../../shared/external';
 import type { ExternalProvider, ProviderContext } from '../types';
+import {
+  extractFirstHttpUrl,
+  hostLikeInputHost,
+  isAllowedHostname,
+  isAllowedHttpsUrl,
+  parseHttpUrl,
+} from '../inputPolicy.ts';
+import { fetchAllowedText } from '../safeFetch.ts';
+
+/**
+ * 输入来源白名单（MS-P1-4 同类审计）：
+ * - `163.com` 及其子域：完整歌单链接只用于提取 ID，随后抓固定模板地址；
+ * - `163cn.tv`：短链。**会抓取用户输入 URL**，因此只允许 HTTPS 且每一跳都校验。
+ */
+const NETEASE_INPUT_DOMAINS = ['163.com', '163cn.tv'] as const;
+const NETEASE_SHORT_LINK_DOMAINS = ['163cn.tv'] as const;
+/** 短链解析时允许重定向到的网易自有域名（仍只允许 HTTPS）。 */
+const NETEASE_SHORT_LINK_REDIRECT_DOMAINS = ['163cn.tv', '163.com'] as const;
+
+const isNeteaseShortLink = (url: URL): boolean =>
+  isAllowedHostname(url.hostname, NETEASE_SHORT_LINK_DOMAINS);
+
+/** 不再用 `/163\.com|163cn\.tv/` 匹配整串；先解析 URL 再看 hostname。 */
+const isNeteaseInput = (input: string): boolean => {
+  const url = extractFirstHttpUrl(input);
+  if (url) {
+    if (isNeteaseShortLink(url)) return isAllowedHttpsUrl(url, NETEASE_SHORT_LINK_DOMAINS);
+    return isAllowedHostname(url.hostname, NETEASE_INPUT_DOMAINS);
+  }
+  const host = hostLikeInputHost(input);
+  return host !== null && isAllowedHostname(host, NETEASE_INPUT_DOMAINS);
+};
 
 const ID_PATTERNS: RegExp[] = [
   /music\.163\.com\/[^\s]*?[?#&]id=(\d+)/i,
@@ -70,21 +102,34 @@ const fetchTrackDetailsByIds = async (
 
 export const neteaseProvider: ExternalProvider = {
   id: 'netease',
-  canHandle: (input: string) => {
-    return /163\.com|163cn\.tv/.test(input);
-  },
+  canHandle: isNeteaseInput,
   resolve: async (req, ctx): Promise<ExternalPlaylist> => {
-    let input = req.input;
-    // 短链解析
-    const shortMatch = input.match(/https?:\/\/163cn\.tv\/[A-Za-z0-9]+/);
-    if (shortMatch) {
+    const rawInput = String(req?.input ?? '');
+    let input = rawInput;
+
+    // 短链解析：只有「输入里的第一个 URL 且为白名单内 HTTPS 短链」才会被抓取；
+    // 重定向逐跳校验（只允许 163cn.tv / 163.com 的 HTTPS 地址），不再抓任意 URL。
+    const firstUrl = extractFirstHttpUrl(rawInput);
+    if (firstUrl && isNeteaseShortLink(firstUrl)) {
+      if (!isAllowedHttpsUrl(firstUrl, NETEASE_SHORT_LINK_DOMAINS)) {
+        throw new Error('网易云短链仅支持 HTTPS 官方链接');
+      }
       try {
-        const text = await ctx.fetchText(shortMatch[0]);
-        // 短链页通常是一段 JS 重定向，含目标 URL
-        const target = text.match(/https?:\/\/[^\s"']*music\.163\.com[^\s"']*/);
-        if (target) input = target[0];
+        const shortPage = await fetchAllowedText(firstUrl, {
+          domains: NETEASE_SHORT_LINK_REDIRECT_DOMAINS,
+          maxRedirects: 3,
+        });
+        // 短链页通常是一段 JS 重定向（或直接 302 到歌曲页），从页面里找目标 URL
+        const target = shortPage.html.match(/https?:\/\/[^\s"']*music\.163\.com[^\s"']*/);
+        if (target) {
+          const targetUrl = parseHttpUrl(target[0]);
+          // 只接受网易自有域名；目标 URL 仅用于提取 ID，不会直接抓取
+          if (targetUrl && isAllowedHostname(targetUrl.hostname, ['163.com'])) {
+            input = targetUrl.toString();
+          }
+        }
       } catch {
-        // 忽略短链解析失败，继续用原输入 regex
+        // 忽略短链解析失败，继续用原输入 regex（不会退回去抓原始短链）
       }
     }
 

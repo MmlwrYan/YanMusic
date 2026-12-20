@@ -32,6 +32,10 @@ import { EXTERNALLY_REGISTERED_CHANNELS, describeScopeTable } from '../src/main/
  * ⚠️ 鉴别力验证（本文件必须能红）：
  *  ① 删掉 `audioSpectrum.ts` 里 `handleObserved` 内的 `observeIpcCall(...)` 调用 → 用例 2 变红；
  *  ② 从 `SCOPE_RULES` 删掉 `media-control:` 规则 → 用例 1 变红。
+ *
+ * 2.0.1（D/E）补充：已登记 `plugin-window` 发送方开始按 scope 强制（行为与允许面审计见
+ * `ipc-plugin-window-scope.test.ts`）。本文件仍守住两件事：9 条直连通道被显式并入规则表 +
+ * 接入观测，以及 `IPC_PERMISSION_STRICT` 默认关闭、不得硬编码开启。
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

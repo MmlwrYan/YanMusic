@@ -148,6 +148,7 @@ import {
   WINDOWS_EXECUTABLE_EXTENSIONS,
   clamp,
   comparePluginText,
+  getPluginIdValidationError,
   isLegacyOfficialMarketplaceSourceEntry,
   normalizePluginId,
 } from './plugins/common';
@@ -166,6 +167,7 @@ import {
   resolvePluginFile,
   toPortableRelativePath,
 } from './plugins/path';
+import { isDirectChildDirectory } from './plugins/safePath';
 import { requestPluginNetwork } from './plugins/network';
 import { readAudioMetadata, resolveAudioTitleAndArtist } from './plugins/audioMetadata';
 import {
@@ -611,8 +613,20 @@ export const listPlugins = (): PluginListResult => {
   };
 };
 
-const findPlugin = (pluginId: string) =>
-  listPlugins().plugins.find((plugin) => plugin.id === normalizePluginId(pluginId)) ?? null;
+/**
+ * 按 pluginId 查找插件描述符。
+ *
+ * P1-2 / P1-4：入参来自不可信 IPC，必须先要求**字符串**再归一化。
+ * 旧实现直接 `normalizePluginId(pluginId)`，而旧归一化会用 `String()` 把
+ * `['plugin.victim']` 拼成 `'plugin.victim'`；现在 `normalizePluginId` 对非字符串返回空串，
+ * 这里再显式挡一层，避免任何调用方绕过守卫后仍能借数组/对象命中他人插件。
+ */
+const findPlugin = (pluginId: unknown) => {
+  if (typeof pluginId !== 'string') return null;
+  const normalizedPluginId = normalizePluginId(pluginId);
+  if (!normalizedPluginId) return null;
+  return listPlugins().plugins.find((plugin) => plugin.id === normalizedPluginId) ?? null;
+};
 
 const getPluginCompatibilityError = (plugin: EchoPluginDescriptor) =>
   plugin.compatibility.compatible
@@ -791,8 +805,27 @@ export const listenPluginWebServerForPlugin = async (
   }
 };
 
-export const getPluginWebServerStatusForPlugin = (pluginId: string): PluginWebServerStatusResult =>
-  getPluginWebServerStatus(normalizePluginId(pluginId));
+/**
+ * P1-6：状态查询与 listen 同级门禁（安全模式 / 插件有效性 / 启用 / webServer 能力），
+ * 并要求调用方 webContents 是该 server 的 owner —— 避免任意窗口查询/探测他人端口。
+ *
+ * 旧实现只有 `getPluginWebServerStatus(normalizePluginId(pluginId))` 一行：
+ * 不校验能力/启用/安全模式，也不校验所有权。
+ */
+export const getPluginWebServerStatusForPlugin = (
+  pluginId: string,
+  webContents: WebContents,
+): PluginWebServerStatusResult => {
+  if (getPluginSafeMode()) return { ok: false, error: '插件安全模式已开启' };
+
+  const plugin = findPlugin(pluginId);
+  if (!plugin) return { ok: false, error: '插件不存在' };
+
+  const accessError = getPluginWebServerAccessError(plugin);
+  if (accessError) return { ok: false, error: accessError };
+
+  return getPluginWebServerStatus(plugin.id, webContents);
+};
 
 export const respondPluginWebServerRequestForPlugin = (
   pluginId: string,
@@ -1329,8 +1362,19 @@ const normalizeMarketplaceIndexPlugin = async (
   if (validateManifest(manifest, '')) return null;
 
   const pluginId = normalizePluginId(manifest.id);
-  const expectedPluginId = normalizePluginId(rawEntry?.id);
-  if (!pluginId || (expectedPluginId && pluginId !== expectedPluginId)) return null;
+  if (!pluginId) return null;
+  // 索引条目的 id 若显式提供，必须同样是合法 ID 且与 manifest.id 一致；
+  // 旧实现把非法 id（如 `..`）归一成空后跳过一致性检查（P1-4 / P2-10）。
+  const rawExpectedPluginId = rawEntry?.id;
+  if (
+    rawExpectedPluginId !== undefined &&
+    rawExpectedPluginId !== null &&
+    rawExpectedPluginId !== ''
+  ) {
+    if (getPluginIdValidationError(rawExpectedPluginId, '索引条目 id')) return null;
+    const expectedPluginId = normalizePluginId(rawExpectedPluginId);
+    if (pluginId !== expectedPluginId) return null;
+  }
 
   const name = String(manifest.name || '').trim();
   const version = String(manifest.version || '').trim();
@@ -1973,6 +2017,13 @@ const findPluginInstallSourceDirectory = (extractDirectory: string, packagePath:
   throw new Error('插件安装包中未找到 manifest.json');
 };
 
+const normalizeExpectedPluginId = (value: unknown) => {
+  if (value === undefined || value === null || value === '') return '';
+  const error = getPluginIdValidationError(value, '期望的插件 ID');
+  if (error) throw new Error(error);
+  return normalizePluginId(value);
+};
+
 const installPluginDirectory = async (
   sourceDirectory: string,
   options: PluginDirectoryInstallOptions,
@@ -1982,10 +2033,15 @@ const installPluginDirectory = async (
 
   const manifestResult = readManifest(join(sourceDirectory, PLUGIN_MANIFEST_FILE));
   if (manifestResult.error) throw new Error(manifestResult.error);
+  // P1-4：安装前严格校验 manifest.id，并把“校验失败”作为明确错误抛给调用方。
+  // 旧实现只做 normalize 非空判断，`manifest.id=".."` 能通过这里（再由下方目录边界兜底），
+  // 现在在入口即拒绝，避免任何 staging/目标目录计算拿到越界 id。
+  const manifestIdError = getPluginIdValidationError(manifestResult.manifest.id, 'manifest.id');
+  if (manifestIdError) throw new Error(manifestIdError);
   const pluginId = normalizePluginId(manifestResult.manifest.id);
   if (!pluginId) throw new Error('manifest.id 不能为空');
 
-  const expectedPluginId = normalizePluginId(options.expectedPluginId);
+  const expectedPluginId = normalizeExpectedPluginId(options.expectedPluginId);
   if (expectedPluginId && pluginId !== expectedPluginId) {
     throw new Error(`插件清单 id 与索引不一致: ${pluginId || '空'} / ${expectedPluginId}`);
   }
@@ -1995,7 +2051,12 @@ const installPluginDirectory = async (
   const targetDirectory = existingPlugin
     ? resolve(existingPlugin.directory)
     : resolve(root, pluginId);
-  if (!isPathInside(root, targetDirectory) || targetDirectory === root) {
+  // 目标必须是插件根的直接子目录：既防 `..`/绝对路径，也防多层路径。
+  if (
+    !isPathInside(root, targetDirectory) ||
+    targetDirectory === root ||
+    !isDirectChildDirectory(root, targetDirectory)
+  ) {
     throw new Error('插件安装目录非法');
   }
 
@@ -2043,6 +2104,15 @@ export const installPluginFromMarketplace = async (
   pluginId: string,
   options: PluginMarketplaceInstallOptions = {},
 ): Promise<PluginMarketplaceInstallResult> => {
+  // P1-4：安装入口同样先做严格 ID 校验，禁止通过 `..` / 路径分隔符等构造目标目录。
+  const pluginIdError = getPluginIdValidationError(pluginId, '插件 ID');
+  if (pluginIdError) {
+    log.warn('[PluginMarketplace] install blocked by invalid plugin id', {
+      sourceId,
+      error: pluginIdError,
+    });
+    return { ok: false, error: pluginIdError };
+  }
   const normalizedPluginId = normalizePluginId(pluginId);
   log.info('[PluginMarketplace] install requested', {
     sourceId,
@@ -3350,12 +3420,23 @@ export const deletePluginFile = (pluginId: string, filePath: string): PluginDele
 };
 
 export const uninstallPlugin = async (pluginId: string): Promise<PluginUninstallResult> => {
+  // P1-4：先严格校验入参。旧实现 `findPlugin('..')` 会命中一个 manifest.id='..' 的插件，
+  // 随后 `deletePluginSqliteDatabases('..')` 把 `rmSync` 指向 userData，整个用户数据被删。
+  const pluginIdError = getPluginIdValidationError(pluginId, '插件 ID');
+  if (pluginIdError) return { ok: false, error: pluginIdError };
+
   const plugin = findPlugin(pluginId);
   if (!plugin) return { ok: false, error: '插件不存在' };
 
   const root = resolve(ensurePluginRoot());
   const directory = resolve(plugin.directory);
-  if (!isPathInside(root, directory) || directory === root) {
+  // 删除目标必须是插件根的直接子目录（不多层、不越界、不等于根），且描述符 id 必须合法。
+  if (
+    getPluginIdValidationError(plugin.id, '插件 ID') ||
+    !isPathInside(root, directory) ||
+    directory === root ||
+    !isDirectChildDirectory(root, directory)
+  ) {
     return { ok: false, error: '插件目录非法' };
   }
 
@@ -3392,18 +3473,35 @@ export const uninstallPlugin = async (pluginId: string): Promise<PluginUninstall
   }
 };
 
-export const getPluginData = (pluginId: string, key: string) =>
-  getKvStorage().get(getPluginStorageKey(pluginId, key));
+/**
+ * P1-2 / P1-4：插件私有存储入口的防御性校验。
+ *
+ * 这些通道的白名单守卫已会拒绝非字符串/非法 pluginId；但数据存储不经过 `findPlugin`，
+ * 若只靠 `normalizePluginId` 的宽松过滤，`['victim']`、`..` 等仍可能落到同一个 KV 前缀。
+ * 因此在数据层再要求严格的合法 ID 字符串；非法调用直接抛错（IPC 会回给调用方失败）。
+ */
+const requireValidPluginId = (pluginId: unknown, label = '插件 ID'): string => {
+  const error = getPluginIdValidationError(pluginId, label);
+  if (error) throw new Error(error);
+  return pluginId as string;
+};
+
+export const getPluginData = (pluginId: string, key: string) => {
+  const validPluginId = requireValidPluginId(pluginId);
+  return getKvStorage().get(getPluginStorageKey(validPluginId, key));
+};
 
 export const setPluginData = (pluginId: string, key: string, value: unknown) => {
-  getKvStorage().set(getPluginStorageKey(pluginId, key), value);
-  trackPluginStorageKey(pluginId, key);
+  const validPluginId = requireValidPluginId(pluginId);
+  getKvStorage().set(getPluginStorageKey(validPluginId, key), value);
+  trackPluginStorageKey(validPluginId, key);
   return { ok: true };
 };
 
 export const deletePluginData = (pluginId: string, key: string) => {
-  getKvStorage().delete(getPluginStorageKey(pluginId, key));
-  untrackPluginStorageKey(pluginId, key);
+  const validPluginId = requireValidPluginId(pluginId);
+  getKvStorage().delete(getPluginStorageKey(validPluginId, key));
+  untrackPluginStorageKey(validPluginId, key);
   return { ok: true };
 };
 

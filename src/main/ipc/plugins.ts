@@ -223,6 +223,11 @@ export const registerPluginHandlers = (context: IpcContext) => {
         // 将来接上真实插件环境后，用这些计数判断能否收紧为「拒绝」。
         log.warn('[Plugins] 插件身份无法反查（发送方非插件窗口），按保守策略放行', info);
       },
+      onInvalidClaim: (info) => {
+        // P1-2（v2.0.1）：声明了非字符串/非法 pluginId（数组、对象、数字、`..` 等）。
+        // 旧实现会把它判为 not-applicable 放行；现在一律拒绝并记录，便于发现攻击/缺陷调用。
+        log.error('[Plugins] 插件身份声明非法，已拒绝该次能力调用', info);
+      },
     }),
   );
 
@@ -483,8 +488,9 @@ export const registerPluginHandlers = (context: IpcContext) => {
   );
   ipcRegistry.registerHandler(
     'plugins:web-server:status',
-    (_event, pluginId: string): PluginWebServerStatusResult =>
-      getPluginWebServerStatusForPlugin(pluginId),
+    // P1-6：状态查询与 listen 同级门禁，并把发送方 WebContents 传入做 owner 校验。
+    (event, pluginId: string): PluginWebServerStatusResult =>
+      getPluginWebServerStatusForPlugin(pluginId, event.sender),
   );
   ipcRegistry.registerHandler(
     'plugins:web-server:respond',

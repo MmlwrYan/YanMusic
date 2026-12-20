@@ -2,6 +2,61 @@ import logger from './logger';
 import type { ImpulseResponsePlaybackOptions } from '../../shared/audio';
 import { DEFAULT_PLAYER_VOLUME } from '../../shared/playback';
 
+/**
+ * 播放失败事件载荷（AE-P0-1）。
+ *
+ * 旧实现用 `new Event('error')` 派发失败，既没有 detail 也不是受信任事件，
+ * 被 store 的 `!event.isTrusted && !event.detail` 守卫直接吞掉。现在统一用
+ * `CustomEvent('error', { detail })` 携带可识别的失败信息，store 侧通过
+ * `getPlaybackErrorDetail()` 读取。
+ *
+ * 目前 native 只在 END_FILE(reason=error) 时给出原因，不携带错误文案/错误码；
+ * 后续若 native 回传更多信息，可在 detail 上扩展字段而不改事件桥。
+ */
+export interface PlaybackErrorDetail {
+  /** 错误码，写入 store.lastError（如 'mpv-load-error'） */
+  type: string;
+  /** 失败阶段/原因（如 mpv END_FILE 的 reason） */
+  reason?: string;
+  /** 底层错误文本（可选） */
+  message?: string;
+}
+
+export type PlaybackErrorEvent = CustomEvent<PlaybackErrorDetail>;
+
+/** 构造带 detail 的播放失败事件（仅由本应用调用方派发，不是外部不可信事件源） */
+export const createPlaybackErrorEvent = (detail: PlaybackErrorDetail): PlaybackErrorEvent =>
+  new CustomEvent<PlaybackErrorDetail>('error', { detail });
+
+/**
+ * 从 error 事件中提取失败信息；无法识别时返回 null。
+ *
+ * 识别规则：
+ * - 带合法 `detail.type` 的合成事件（`createPlaybackErrorEvent` 的产物）→ 接受；
+ * - 受信任的原生 error 事件（无 detail）→ 保持旧守卫的兼容语义，按 `event.type` 归类；
+ * - 其它无 detail 的合成事件 → 拒绝（防止「伪造 Event」绕过失败处理）。
+ */
+export const getPlaybackErrorDetail = (
+  event: Event | null | undefined,
+): PlaybackErrorDetail | null => {
+  if (!event) return null;
+  const candidate = (event as CustomEvent<Partial<PlaybackErrorDetail> | undefined>).detail;
+  if (candidate && typeof candidate === 'object') {
+    const type = typeof candidate.type === 'string' ? candidate.type.trim() : '';
+    if (type) {
+      return {
+        type,
+        reason: typeof candidate.reason === 'string' ? candidate.reason : undefined,
+        message: typeof candidate.message === 'string' ? candidate.message : undefined,
+      };
+    }
+  }
+  if (event.isTrusted) {
+    return { type: event.type || 'playback-error' };
+  }
+  return null;
+};
+
 export interface PlayerEngineEvents {
   timeUpdate?: (currentTime: number) => void;
   durationChange?: (duration: number) => void;
@@ -10,7 +65,7 @@ export interface PlayerEngineEvents {
   ended?: () => void;
   play?: () => void;
   pause?: () => void;
-  error?: (event: Event) => void;
+  error?: (event: PlaybackErrorEvent) => void;
   /** 主进程看门狗检测到播放卡死，携带卡死时的播放位置（秒） */
   stalled?: (position: number) => void;
 }
@@ -46,10 +101,11 @@ const clamp = (value: number, min: number, max: number): number =>
 const DEFAULT_REFERENCE_LUFS = -14.0;
 
 // mpv preload API（类型来自 electron.d.ts）
-const mpv = window.electron?.mpv;
+// 用 typeof window 兜底：让纯函数（事件判定等）可在 node 测试环境直接 import。
+const mpv = typeof window !== 'undefined' ? window.electron?.mpv : undefined;
 
 // 原生媒体控制 preload API
-const mediaControls = window.electron?.mediaControls;
+const mediaControls = typeof window !== 'undefined' ? window.electron?.mediaControls : undefined;
 
 export class PlayerEngine {
   private events: PlayerEngineEvents = {};
@@ -72,7 +128,7 @@ export class PlayerEngine {
 
   constructor() {
     if (mpv) {
-      this.bindMpvEvents();
+      this.bindMpvEvents(mpv);
     } else {
       logger.error('PlayerEngine', 'mpv API not available');
     }
@@ -80,8 +136,8 @@ export class PlayerEngine {
 
   // ── mpv 事件监听 ──
 
-  private bindMpvEvents(): void {
-    const offTime = mpv.onTimeUpdate((time: number) => {
+  private bindMpvEvents(mpvApi: NonNullable<typeof mpv>): void {
+    const offTime = mpvApi.onTimeUpdate((time: number) => {
       if (time === this.lastTimeValue) return;
       this.lastTimeValue = time;
       // 节流：限制时间更新频率
@@ -92,19 +148,19 @@ export class PlayerEngine {
     });
     this.cleanupFns.push(offTime);
 
-    const offDuration = mpv.onDurationChange((duration: number) => {
+    const offDuration = mpvApi.onDurationChange((duration: number) => {
       if (duration === this.durationValue) return;
       this.durationValue = duration;
       this.events.durationChange?.(duration);
     });
     this.cleanupFns.push(offDuration);
 
-    const offFileLoaded = mpv.onFileLoaded?.(() => {
+    const offFileLoaded = mpvApi.onFileLoaded?.(() => {
       this.events.fileLoaded?.();
     });
     if (offFileLoaded) this.cleanupFns.push(offFileLoaded);
 
-    const offState = mpv.onStateChange((state: { playing?: boolean; paused?: boolean }) => {
+    const offState = mpvApi.onStateChange((state: { playing?: boolean; paused?: boolean }) => {
       if (state.playing) {
         this.events.play?.();
       } else if (state.paused) {
@@ -113,21 +169,30 @@ export class PlayerEngine {
     });
     this.cleanupFns.push(offState);
 
-    const offEnd = mpv.onPlaybackEnd((reason: string) => {
+    const offEnd = mpvApi.onPlaybackEnd((reason: string) => {
       if (reason === 'eof') {
         this.events.ended?.();
       } else if (reason === 'error') {
-        this.events.error?.(new Event('error'));
+        // mpv 以 END_FILE(error) 结束时必须携带 detail：旧实现派发的 new Event('error')
+        // 无 detail 且 isTrusted=false，会被 store 的 error 守卫吞掉（AE-P0-1）。
+        this.events.error?.(createPlaybackErrorEvent({ type: 'mpv-load-error', reason: 'error' }));
       }
     });
     this.cleanupFns.push(offEnd);
 
-    const offError = mpv.onError((message: string) => {
+    const offError = mpvApi.onError((message: string) => {
+      // 评估结论（AE-P0-1）：暂不把 mpv:error 并入播放失败处理。
+      // 主进程 mpv:error 目前只来自 controller 的 'error' 事件（controller.ts:461-463），
+      // 而 native 侧 PlayerEvent::error 从未构造（types.rs:131），即该通道没有生产方，
+      // 也没有证据表明它只对应「播放失败」；贸然并入会把非播放错误误报成失败曲目。
+      // 真正的加载/解码失败由 END_FILE(error) → playback-end('error') 覆盖。
+      // 若后续 native 把 END_FILE 的错误码/文案接到 PlayerEvent::error，再在此转发，
+      // 并携带 detail.type 使其进入同一失败处理。
       logger.error('PlayerEngine', 'mpv error', { message });
     });
     this.cleanupFns.push(offError);
 
-    const offStall = mpv.onStall?.((position: number) => {
+    const offStall = mpvApi.onStall?.((position: number) => {
       this.events.stalled?.(position);
     });
     if (offStall) this.cleanupFns.push(offStall);
