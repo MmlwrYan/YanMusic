@@ -243,47 +243,126 @@ jobs:
           set -e
           mkdir -p build/mpv
 
+          # 在 Homebrew 目录中查找依赖库（用于解析 @rpath/<name>）
+          find_brew_dylib() {
+            local name="$1"
+            local candidate
+            for candidate in \
+              "/opt/homebrew/lib/$name" \
+              "/usr/local/lib/$name" \
+              /opt/homebrew/opt/*/lib/"$name" \
+              /usr/local/opt/*/lib/"$name"; do
+              if [ -f "$candidate" ]; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+
           # 递归复制 dylib 依赖（macOS 专用）
+          #
+          # v2.0.1：旧实现只匹配 /opt/homebrew 与 /usr/local 的**绝对路径**依赖，
+          # 漏掉 Homebrew 新构建中的 `@rpath/...` 依赖（真实案例：
+          # `@rpath/libbrotlicommon.1.dylib`）。dlopen(libmpv) 时报
+          # "Library not loaded"，应用启动后无音频、macOS 冒烟因 fatal 日志失败。
+          # 现在同时解析 @rpath（在 Homebrew 目录里找）与 @loader_path。
+          # 依赖没有完全收齐会在后面的 verify_macos_bundle_deps 里失败。
           copy_dylibs_recursive() {
             local bin_or_lib="$1"
             local dest_dir="$2"
             local depth="${3:-0}"
-            if [ "$depth" -gt 5 ]; then return; fi
+            local deps dep base_name resolved
+            if [ "$depth" -gt 12 ]; then
+              echo "ERROR: dylib 依赖递归深度超过 12：$bin_or_lib"
+              return 1
+            fi
 
-            otool -L "$bin_or_lib" 2>/dev/null | awk '/\/opt\/homebrew|\/usr\/local/{print $1}' | while read -r lib; do
-              local base_name
-              base_name=$(basename "$lib")
+            deps=$(otool -L "$bin_or_lib" 2>/dev/null | awk 'NR > 1 { print $1 }' || true)
+            while IFS= read -r dep; do
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                /usr/lib/*|/System/Library/*) continue ;;
+                @loader_path/*) resolved="$(dirname "$bin_or_lib")/${dep#@loader_path/}" ;;
+                @rpath/*) resolved="$(find_brew_dylib "${dep#@rpath/}")" || continue ;;
+                /*) resolved="$dep" ;;
+                *) continue ;;
+              esac
+              [ -f "$resolved" ] || continue
+              base_name=$(basename "$resolved")
               if [ -f "$dest_dir/$base_name" ]; then continue; fi
-              if [ -f "$lib" ]; then
-                cp "$lib" "$dest_dir/" 2>/dev/null || true
-                # 递归处理这个 dylib 的依赖
-                copy_dylibs_recursive "$dest_dir/$base_name" "$dest_dir" $((depth + 1))
-              fi
-            done
+              cp "$resolved" "$dest_dir/" || {
+                echo "ERROR: 复制 dylib 失败：$resolved"
+                return 1
+              }
+              # 递归处理这个 dylib 的依赖
+              copy_dylibs_recursive "$dest_dir/$base_name" "$dest_dir" $((depth + 1)) || return 1
+            done <<< "$deps"
           }
 
           # 修复 macOS dylib 的加载路径，使用 @loader_path 相对路径
           fix_macos_rpaths() {
             local lib_dir="$1"
+            local dylib dylib_name dep dep_name
 
             # 修复每个 dylib 内部的依赖引用
             for dylib in "$lib_dir"/*.dylib; do
               [ -f "$dylib" ] || continue
-              local dylib_name
               dylib_name=$(basename "$dylib")
+              chmod u+w "$dylib" 2>/dev/null || true
               # 修复 dylib 的 install name
               install_name_tool -id "@loader_path/$dylib_name" "$dylib" 2>/dev/null || true
-              # 修复 dylib 内部引用的其他 dylib
-              otool -L "$dylib" | awk '/\/opt\/homebrew|\/usr\/local/{print $1}' | while read -r dep; do
-                local dep_name
+              # 修复 dylib 内部引用的其他 dylib：
+              # 只要该 dylib 已随包复制，就把引用统一改成 @loader_path/<name>（含 @rpath 形式）。
+              while IFS= read -r dep; do
+                [ -n "$dep" ] || continue
                 dep_name=$(basename "$dep")
-                if [ -f "$lib_dir/$dep_name" ]; then
-                  install_name_tool -change "$dep" "@loader_path/$dep_name" "$dylib" 2>/dev/null || true
+                if [ -f "$lib_dir/$dep_name" ] && [ "$dep" != "@loader_path/$dep_name" ]; then
+                  install_name_tool -change "$dep" "@loader_path/$dep_name" "$dylib" || {
+                    echo "ERROR: install_name_tool 修复失败：$dylib ($dep)"
+                    return 1
+                  }
                 fi
-              done
+              done <<< "$(otool -L "$dylib" 2>/dev/null | awk 'NR > 1 { print $1 }' || true)"
             done
 
             echo "rpath fixup complete"
+          }
+
+          # 校验 macOS 打包的 dylib 依赖闭包完整：
+          # 不得残留 @rpath/绝对路径的外部依赖；所有 @loader_path 依赖必须真的在 build/mpv 里。
+          verify_macos_bundle_deps() {
+            local lib_dir="$1"
+            local dylib dep dep_name missing=0
+            for dylib in "$lib_dir"/*.dylib; do
+              [ -f "$dylib" ] || continue
+              while IFS= read -r dep; do
+                [ -n "$dep" ] || continue
+                case "$dep" in
+                  /usr/lib/*|/System/Library/*) continue ;;
+                  @loader_path/*)
+                    dep_name=$(basename "$dep")
+                    if [ ! -f "$lib_dir/$dep_name" ]; then
+                      echo "ERROR: $dylib 依赖缺失：$dep"
+                      missing=1
+                    fi
+                    ;;
+                  @rpath/*)
+                    echo "ERROR: $dylib 仍引用未解析的 @rpath 依赖：$dep"
+                    missing=1
+                    ;;
+                  /*)
+                    echo "ERROR: $dylib 仍引用绝对路径依赖：$dep"
+                    missing=1
+                    ;;
+                esac
+              done <<< "$(otool -L "$dylib" 2>/dev/null | awk 'NR > 1 { print $1 }' || true)"
+            done
+            if [ "$missing" -ne 0 ]; then
+              echo "ERROR: macOS libmpv 依赖闭包不完整（缺 dylib 时应用虽能启动但无法播放）"
+              return 1
+            fi
+            echo "macOS dylib 依赖闭包完整"
           }
 
           # Homebrew 依赖里可能包含无后缀 Mach-O（例如 Python.framework 的 Python）。
@@ -333,6 +412,7 @@ jobs:
                 copy_dylibs_recursive "$lib" "build/mpv"
               done
               fix_macos_rpaths "build/mpv"
+              verify_macos_bundle_deps "build/mpv"
               sign_macos_macho_dir "build/mpv"
               verify_macos_macho_dir "build/mpv"
               echo "libmpv macOS arm64 prepared"
@@ -396,6 +476,7 @@ jobs:
                 exit 1
               fi
               fix_macos_rpaths "build/mpv"
+              verify_macos_bundle_deps "build/mpv"
               sign_macos_macho_dir "build/mpv"
               verify_macos_macho_dir "build/mpv"
               echo "libmpv macOS x64 prepared"
